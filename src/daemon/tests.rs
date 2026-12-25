@@ -11,6 +11,9 @@ struct FakeRunner {
 }
 
 impl Runner for FakeRunner {
+    fn cuda(&self, slots: &[usize]) -> String {
+        format!("{slots:?}")
+    }
     fn start(
         &mut self,
         job: &Launch,
@@ -152,6 +155,14 @@ async fn lost_runner_notifies_waiters_and_keeps_uncertain_reservations() -> Resu
         panic!()
     };
     assert!(matches!(job.outcome, Some(Outcome::RunnerError(_))));
+    let snapshot = daemon.queue.status();
+    assert_eq!(snapshot.reserved.cpus, 2);
+    assert_eq!(snapshot.quarantined.cpus, 1);
+    assert_eq!(snapshot.quarantined.gpus, 1);
+    let held = snapshot.jobs.iter().find(|j| j.info.id == failed).unwrap();
+    assert!(held.quarantined);
+    assert_eq!(held.gpu_slots, vec![0]);
+    assert!(held.timing.finished_ms.is_some());
     assert!(daemon.active.contains_key(&peer));
     assert!(!daemon.active.contains_key(&next));
     let Response::Wait(job) = blocked.try_recv()? else {
@@ -227,4 +238,47 @@ fn disconnected_waiters_release_slots() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn holds_share_fifo_and_wake_waiters_without_a_runner() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let queue = Queue::new(
+        root.path().into(),
+        Config {
+            cores: 2,
+            memory: 4,
+            gpus: 1,
+            reserve_cores: 0,
+        },
+    )?;
+    let mut daemon = Daemon::new(queue, FakeRunner::default());
+    let gpu = crate::model::Resources {
+        cpus: 0,
+        mem_gb: 0,
+        gpus: 1,
+    };
+    let first = enqueue(&mut daemon, 1, 1, 1, 0)?;
+    let hold = daemon.queue.hold("manual".into(), gpu)?;
+    let next = enqueue(&mut daemon, 1, 1, 1, 0)?;
+    daemon.schedule()?;
+    let (tx, mut grant) = oneshot::channel();
+    daemon.handle(Request::Wait(hold), tx);
+    assert_eq!(daemon.waiters.len(), 1);
+    daemon.runner.exits.remove(&first).unwrap().send(0).unwrap();
+    reap(&mut daemon).await?;
+    assert!(
+        matches!(grant.try_recv()?, Response::Wait(j) if j.manual && j.status == JobStatus::Running)
+    );
+    assert!(daemon.active.is_empty());
+    assert_eq!(daemon.runner.launches.len(), 1);
+    let pending = daemon.queue.hold("withdraw".into(), gpu)?;
+    let (tx, mut withdrawn) = oneshot::channel();
+    daemon.handle(Request::Wait(pending), tx);
+    daemon.dispatch(Request::Release(pending))?;
+    assert!(matches!(withdrawn.try_recv()?, Response::Wait(j) if j.status == JobStatus::Cancelled));
+    daemon.dispatch(Request::Release(hold))?;
+    daemon.schedule()?;
+    assert_eq!(daemon.runner.launches.last(), Some(&(next, vec![0])));
+    daemon.shutdown().await
 }

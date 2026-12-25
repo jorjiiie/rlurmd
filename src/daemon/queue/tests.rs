@@ -13,7 +13,7 @@ fn prepared() -> PreparedJob {
             mem_gb: 1,
             gpus: 1,
         },
-        python: "python3".into(),
+        execution: Execution::Python("python3".into()),
     }
 }
 
@@ -22,8 +22,8 @@ fn cancels_queued_jobs_by_name_or_id_and_keeps_them_visible() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut state = Queue::new(root.path().into(), capacity())?;
     state.jobs.push(Job {
+        timing: Default::default(),
         id: 42,
-        dir: "jobs/42".into(),
         state: JobState::Submitted {
             spec: prepared(),
             phase: Phase::Queued,
@@ -292,5 +292,32 @@ fn cancel_only_affects_the_requested_job_and_preserves_its_files() -> Result<()>
         fixture.state.info(other.id)?.status,
         protocol::JobStatus::Staging
     );
+    Ok(())
+}
+
+#[test]
+fn cached_completion_replaces_active_row_and_keeps_slots() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.write_job(&VALID_CONFIG.replace("gpus = 0", "gpus = 1"))?;
+    let request = fixture.request();
+    let state = &mut fixture.state;
+    state.submit(request)?;
+    let id = fixture.staged.id;
+    state.schedule(|_| unreachable!())?;
+    let initial = state.status();
+    assert_eq!(initial.active_count, 1);
+    state.finish(id, Outcome::Exit(0))?;
+    assert!(state.jobs.is_empty());
+    let done = state.snapshot(Some(initial.history_revision));
+    assert_ne!(done.history_revision, initial.history_revision);
+    assert_eq!(done.reserved.gpus, 0);
+    assert_eq!(done.jobs.len(), 1);
+    assert_eq!(done.jobs[0].gpu_slots, [0]);
+    assert!(done.jobs[0].timing.finished_ms.is_some());
+    let next = state.stage()?;
+    let incremental = state.snapshot(Some(done.history_revision));
+    assert_eq!(incremental.jobs.len(), 1);
+    assert_eq!(incremental.jobs[0].info.id, next.id);
+    assert_eq!(state.list().len(), 2);
     Ok(())
 }

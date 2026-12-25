@@ -31,6 +31,66 @@ The CLI treats numeric names as IDs. Each socket connection
 carries one newline-terminated JSON request. Keep the write side open until
 the daemon sends its JSON reply and closes the connection.
 
+## Manual reservations
+
+Use a hold for work you launch yourself, such as a notebook.
+
+```sh
+rlurmd hold --name notebook          # defaults to one GPU
+rlurmd wait ID                       # replace ID with Hold.id
+# Set CUDA_VISIBLE_DEVICES to Wait.cuda_visible_devices for your process.
+# After the process and its workers have stopped:
+rlurmd release ID
+```
+
+`hold` returns immediately with an ID. A `queued` request has no devices
+yet. A `running` hold has been granted. Only start work after a grant.
+`wait` succeeds immediately for an existing grant and exits nonzero if the
+hold was withdrawn or released. Disconnecting leaves the request in place.
+Use `ls` to recover the ID and assigned GPU UUIDs. `release` also withdraws
+a queued request.
+
+Specify any combination of `--gpus N`, `--cpus N` and `--memory GiB`.
+With a CPU or memory request, GPUs default to zero. Holds share normal
+scheduling priority and FIFO rules. Use `priority ID VALUE` while queued.
+They reserve scheduler capacity only. No process, cgroup, job directory
+or metrics are created. You manage the external process and its limits.
+
+Holds last until release or daemon shutdown. **Restarting clears all holds**
+and external processes may still be using those GPUs. Stop external work
+before restarting or reserve its devices again before submitting jobs.
+
+## Watching jobs
+
+Build with `cargo build --release` and use the same binary for the daemon
+and viewers. Restart an older daemon when idle to pick up the new status
+request. Restarting cancels running jobs.
+
+```sh
+./target/release/rlurmd top
+./target/release/rlurmd top --once
+./target/release/rlurmd status
+./target/release/rlurmd web --port 8766
+```
+
+`top` refreshes once a second. Scroll with the arrows or Page Up / Page
+Down and press `q` to quit. Piping its output prints one snapshot.
+`status` prints JSON for the scheduler and retained jobs, including timestamps in Unix
+milliseconds. Reserved totals include quarantined resources. GPU slot
+numbers refer to the scheduler pool.
+
+Open [the local dashboard](http://127.0.0.1:8766/) while `web` runs.
+Search by name or ID, filter by state, sort the queue and select a job to
+see timing, outcome and metric charts. Capacity bars show reservations.
+Charts show measurements where available. CPU and memory charts require
+cgroup accounting. GPU measurements cover the entire device.
+
+Both viewers are independent clients. Stopping them leaves jobs running.
+The dashboard exposes read-only current and historical data, including
+job names, to anyone who can reach it. It has no authentication or job
+controls. It listens only on IPv4 loopback. For reverse proxy use and
+API details see [frontend/README.md](frontend/README.md).
+
 ## Running an experiment
 
 See the [job author guide](JOB-SPEC.md) for the execution contract and a
@@ -41,7 +101,7 @@ and limitations.
 2. Write [job.toml](examples/job.toml) and `main.py` there. Optionally set
    `python` under `[job]` to an absolute interpreter path. The default is `python3`.
 3. Run `rlurmd submit ID`. Python runs in the job directory.
-4. Use `rlurmd ls` for session status, `rlurmd priority ID VALUE` to edit
+4. Use `rlurmd ls` for active jobs and history, `rlurmd priority ID VALUE` to edit
    queued priority (for example, `rlurmd priority 42 -10`), and `rlurmd cancel ID` to cancel queued or running jobs.
 
 Relative paths in `main.py` resolve inside the job directory, alongside
@@ -79,7 +139,7 @@ is cancelled. It prints the final job record under the JSON key `Wait`.
 The command exits zero on success and nonzero on failure or cancellation.
 The job's own exit code or signal is in `Wait.outcome`.
 
-Already finished jobs return immediately. Unknown and unsubmitted IDs
+Finished jobs still in history return immediately. Unknown and unsubmitted IDs
 return an error. Waits belong to the current daemon session. Disconnecting
 a waiter leaves the job running.
 
@@ -108,13 +168,38 @@ fit the remaining capacity continue.
 
 SIGINT and SIGTERM stop the daemon and cancel all running jobs. A hard crash
 can leave processes behind, including GPU monitors. Check for surviving
-workers before restarting. The next session starts empty and assumes
+workers before restarting. The next session starts with an empty run queue and assumes
 all configured devices are available. Each
 `records/ID.json` holds the last successfully recorded status. Writes are best effort.
 A storage error can leave this record missing or stale. The live queue and
 wait notifications still reflect the in-memory state. For a previously staged
 or queued job, run `rlurmd submit ID` again. This reads the current files
 and discards previous CLI overrides and priority edits.
+
+## Job history
+
+`ls`, `status`, `top` and the dashboard combine live jobs with a single
+history cache. Startup reads `records/ID.json` into the cache. Completed,
+failed and cancelled jobs enter it directly as they leave the live queue.
+Quarantined jobs stay live until shutdown because they still own resources.
+Holds are session-only. No historical job starts or reserves resources.
+
+The cache has an estimated **20 MiB metadata budget**. Startup orders
+records by file modification time and skips unreadable or invalid records
+with a warning. Live completions enter as the newest items. Eviction drops
+the oldest cached entries and leaves every file on disk. The budget excludes
+live jobs, response buffers and allocator overhead. Detailed measurements
+stay in the job directory and are read only when requested.
+
+Prior records appear with `previous_session: true`. A last recorded state of
+`running` appears as `interrupted`, and `queued` appears as `abandoned`.
+These labels describe what the daemon last knew. They do not prove that a
+process exited. Old staging and queued records remain available for explicit
+submission. Resubmitting replaces the cached row with the live job of the
+same ID. The original record stays unchanged until submission succeeds.
+Older records without timestamps can still appear and their missing times
+remain unknown. To list just this session, use
+`rlurmd ls | jq '.Ls.jobs[] | select(.previous_session != true)'`.
 
 ## Keeping physical cores available on Linux
 
@@ -180,6 +265,36 @@ its `cgroup.subtree_control` and allow the daemon to migrate children there.
 With this variable alone and no enforcement flags, accounting remains
 best effort. If setup fails, the job runs with blank cgroup counters.
 With neither mechanism, the daemon uses process groups only.
+
+## System metrics
+
+Linux daemons sample the machine once per second, even with an empty queue.
+`rlurmd top` shows current host usage alongside reservations. Run
+`rlurmd status | jq .Status.host` for the latest sample. The read-only web
+viewer shows up to five minutes of measurements under System and GPU tabs.
+
+* CPU busy and I/O wait percentages use deltas from `/proc/stat` across
+  all logical CPUs. The first sample has no rate. RAM used is total minus
+  available. Swap usage, 1/5/15-minute load averages, runnable and total
+  task counts, blocked tasks and cumulative context switches are also logged.
+* For configured GPUs, two streaming `nvidia-smi` helpers cover the pool.
+  The `gpus` array follows scheduler slot order. Readings include all work
+  on the device, even outside rlurmd. GPU busy, memory busy, VRAM, power,
+  temperature, SM and memory clocks come from the basic query.
+* On supported systems, `dmon` adds SM utilization, SM occupancy, tensor
+  activity and DRAM bandwidth utilization (GPM IDs 2, 3, 5 and 10).
+  These are distinct percentages. A kernel can keep the GPU busy while
+  using only a subset of SMs. Tensor activity measures time spent on
+  tensor operations. Missing, warming up or stale counters are null.
+  If the optional helper exits, basic monitoring continues.
+
+The daemon keeps the latest 300 samples in memory. It also writes
+`host.jsonl` under the data directory, rotating at 32 MiB and retaining
+one `host.previous.jsonl`. File history spans restarts. Slot mappings can
+change across restarts. Each line has a Unix timestamp in milliseconds.
+The logger collects aggregate counters only, without process names or
+command lines. Sampling and log failures are reported on daemon stderr.
+Job scheduling and the per-job `--sample-ms` setting are independent.
 
 ## Job metrics
 

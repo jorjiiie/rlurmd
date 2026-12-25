@@ -3,8 +3,16 @@ use crate::model::{JobInfo, JobStatus, Outcome};
 use anyhow::{Result, bail, ensure};
 use std::path::PathBuf;
 
+pub(super) enum Execution {
+    Python(String),
+    Manual,
+}
+pub(super) enum Scheduled {
+    Process(Launch),
+    Granted(u64),
+}
 pub(super) struct PreparedJob {
-    pub python: String,
+    pub execution: Execution,
     pub name: String,
     pub priority: i32,
     pub resources: Resources,
@@ -12,8 +20,8 @@ pub(super) struct PreparedJob {
 
 pub(super) struct Job {
     pub id: u64,
-    pub dir: PathBuf,
     pub state: JobState,
+    pub timing: crate::model::Timing,
 }
 
 pub(super) enum JobState {
@@ -24,6 +32,7 @@ pub(super) enum JobState {
 pub(super) enum Phase {
     Queued,
     Running(Vec<usize>),
+    Held(Vec<usize>, String),
     Cancelled,
     Finished(Outcome),
     Quarantined(Vec<usize>, Outcome),
@@ -50,14 +59,24 @@ impl Job {
         let (status, outcome) = match phase {
             None => (JobStatus::Staging, None),
             Some(Phase::Queued) => (JobStatus::Queued, None),
-            Some(Phase::Running(_)) => (JobStatus::Running, None),
+            Some(Phase::Running(_) | Phase::Held(..)) => (JobStatus::Running, None),
             Some(Phase::Cancelled) => (JobStatus::Cancelled, None),
-            Some(Phase::Finished(Outcome::Exit(0))) => (JobStatus::Done, Some(Outcome::Exit(0))),
+            Some(Phase::Finished(o @ (Outcome::Exit(0) | Outcome::Released))) => {
+                (JobStatus::Done, Some(o.clone()))
+            }
             Some(Phase::Finished(o) | Phase::Quarantined(_, o)) => {
                 (JobStatus::Failed, Some(o.clone()))
             }
         };
+        let manual = spec.is_some_and(|s| matches!(s.execution, Execution::Manual));
+        let cuda_visible_devices = match phase {
+            Some(Phase::Held(_, cuda)) => Some(cuda.clone()),
+            _ => None,
+        };
         JobInfo {
+            previous_session: false,
+            manual,
+            cuda_visible_devices,
             id: self.id,
             status,
             outcome,
@@ -68,6 +87,17 @@ impl Job {
             gpus: spec.map_or(0, |s| s.resources.gpus),
         }
     }
+    pub fn view(&self) -> crate::model::JobView {
+        crate::model::JobView {
+            info: self.to_info(),
+            timing: self.timing.clone(),
+            gpu_slots: self
+                .reservation()
+                .map_or_else(Vec::new, |(_, slots)| slots.to_vec()),
+            quarantined: matches!(self.submitted(), Some((_, Phase::Quarantined(..)))),
+        }
+    }
+
     pub fn candidate(&self) -> Option<Candidate> {
         let (spec, Phase::Queued) = self.submitted()? else {
             return None;
@@ -79,7 +109,10 @@ impl Job {
         })
     }
     pub fn reservation(&self) -> Option<(Resources, &[usize])> {
-        let (spec, Phase::Running(devices) | Phase::Quarantined(devices, _)) = self.submitted()?
+        let (
+            spec,
+            Phase::Running(devices) | Phase::Held(devices, _) | Phase::Quarantined(devices, _),
+        ) = self.submitted()?
         else {
             return None;
         };
@@ -97,9 +130,13 @@ impl Job {
         Ok(())
     }
     pub fn cancel_queued(&mut self) -> Result<()> {
-        let JobState::Submitted { phase, .. } = &mut self.state else {
+        let JobState::Submitted { phase, spec } = &mut self.state else {
             bail!("job {} is staged, not queued or running", self.id)
         };
+        ensure!(
+            matches!(spec.execution, Execution::Python(_)),
+            "use release for manual holds"
+        );
         match phase {
             Phase::Queued | Phase::Cancelled => *phase = Phase::Cancelled,
             Phase::Running(_) => bail!("runner must finish first"),
@@ -121,18 +158,47 @@ impl Job {
         };
         Ok(())
     }
-    pub fn launch(&mut self, devices: Vec<usize>) -> Result<Launch> {
+    pub fn release(&mut self) -> Result<()> {
+        let JobState::Submitted { spec, phase } = &mut self.state else {
+            bail!("not a manual hold")
+        };
+        ensure!(
+            matches!(spec.execution, Execution::Manual),
+            "not a manual hold"
+        );
+        *phase = match phase {
+            Phase::Queued => Phase::Cancelled,
+            Phase::Held(..) => Phase::Finished(Outcome::Released),
+            _ => bail!("hold is no longer active"),
+        };
+        Ok(())
+    }
+
+    pub fn launch(
+        &mut self,
+        dir: PathBuf,
+        devices: Vec<usize>,
+        select: impl FnOnce(&[usize]) -> String,
+    ) -> Result<Scheduled> {
         let JobState::Submitted { spec, phase } = &mut self.state else {
             bail!("not submitted")
         };
         ensure!(matches!(phase, Phase::Queued), "job is not queued");
+        let python = match &spec.execution {
+            Execution::Manual => {
+                let cuda = select(&devices);
+                *phase = Phase::Held(devices, cuda);
+                return Ok(Scheduled::Granted(self.id));
+            }
+            Execution::Python(python) => python.clone(),
+        };
         *phase = Phase::Running(devices.clone());
-        Ok(Launch {
+        Ok(Scheduled::Process(Launch {
             id: self.id,
-            dir: self.dir.clone(),
-            python: spec.python.clone(),
+            dir,
+            python,
             resources: spec.resources,
             devices,
-        })
+        }))
     }
 }

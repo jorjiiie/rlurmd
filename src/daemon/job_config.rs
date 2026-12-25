@@ -51,7 +51,9 @@ pub(super) fn prepare_job(bytes: &[u8], options: &model::SubmitJobOptions) -> Re
             mem_gb: options.mem_gb.unwrap_or(config.resources.mem_gb),
             gpus: config.resources.gpus,
         },
-        python: config.job.python.unwrap_or_else(|| "python3".into()),
+        execution: super::job::Execution::Python(
+            config.job.python.unwrap_or_else(|| "python3".into()),
+        ),
     })
 }
 

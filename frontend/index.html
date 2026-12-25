@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Job monitor · rlurmd</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <svg width="24" height="20" viewBox="0 0 24 20" aria-hidden="true" class="logo">
+          <path fill="currentColor" d="M1 10h5v9H1zm8-5h5v14H9zm8-4h5v18h-5z" />
+        </svg>
+        <b>rlurmd</b><span class="subbrand">Job monitor</span>
+        <span class="grow"></span>
+        <span id="connection" role="status">Connecting</span>
+        <span id="updated"></span>
+        <button id="pause" aria-label="Pause updates" title="Pause updates"></button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div id="notice" class="notice" role="alert" hidden></div>
+      <section aria-label="Resources">
+        <div class="heading">
+          <h1 id="views">
+            <button aria-pressed="true" data-view="reservations">Reservations</button>
+            <button aria-pressed="false" data-view="system">System</button>
+          </h1>
+          <span id="cursor-time"></span>
+          <select id="history" aria-label="Reservation history range">
+            <option value="900">Last 15 min</option>
+            <option value="3600">Last hour</option>
+            <option value="0" selected>Session</option>
+          </select>
+        </div>
+        <div id="capacity"></div>
+        <div id="host" hidden>
+          <div id="host-note" role="status"></div>
+          <div id="host-charts"></div>
+        </div>
+      </section>
+      <section aria-label="Jobs">
+        <div class="filters">
+          <nav aria-label="Job filters" id="filters"></nav>
+          <label class="search">
+            <svg viewBox="0 0 24 24" class="icon">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15.5 15.5 5.5 5.5" />
+            </svg>
+            <input
+              type="search"
+              id="search"
+              placeholder="Search by name or ID"
+              aria-label="Search jobs"
+              autocomplete="off"
+            />
+            <kbd>/</kbd>
+          </label>
+          <label class="sort"
+            >Sort by
+            <select id="sort" aria-label="Sort jobs by">
+              <option value="default">Status</option>
+              <option value="recent">Newest</option>
+              <option value="priority">Priority</option>
+              <option value="duration">Runtime</option>
+              <option value="name">Name</option>
+            </select></label
+          >
+        </div>
+        <div id="hint" hidden></div>
+        <table>
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th>ID</th>
+              <th>Status</th>
+              <th>CPU</th>
+              <th>RAM</th>
+              <th>GPU</th>
+              <th>Priority</th>
+              <th id="time-heading">Runtime</th>
+            </tr>
+          </thead>
+          <tbody id="jobs"></tbody>
+        </table>
+        <div class="empty" id="empty">Connecting to scheduler…</div>
+        <div class="foot">
+          <span id="shown"></span>
+          <span id="pages" hidden
+            ><button id="prev-page">Previous</button> <button id="next-page">Next</button></span
+          ><span id="uptime"></span><span>Read only</span>
+        </div>
+      </section>
+    </main>
+    <dialog id="drawer" aria-labelledby="job-title">
+      <div class="detail-head">
+        <span>Job details</span
+        ><button id="close" aria-label="Close job details">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19" /></svg>
+        </button>
+      </div>
+      <div class="detail-content">
+        <div id="metadata"></div>
+        <div class="heading">
+          <h2>Metrics</h2>
+          <select id="range" aria-label="Metrics time range">
+            <option value="60">Last minute</option>
+            <option value="300" selected>Last 5 min</option>
+            <option value="0">All loaded</option>
+          </select>
+        </div>
+        <div id="detail-note"></div>
+        <div id="charts"></div>
+      </div>
+    </dialog>
+  </body>
+</html>

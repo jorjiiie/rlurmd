@@ -1,5 +1,6 @@
 """Run after cargo build with python3 tests/daemon.py."""
 from contextlib import ExitStack
+import http.client
 import json
 import resource
 import select
@@ -100,7 +101,16 @@ exec "{sys.executable}" "$@"
 """)
         python.chmod(0o700)
         self.helper = self.root / "nvidia-smi"
-        self.helper.write_text('#!/bin/sh\necho "$$ $*"\nexec sleep 30\n')
+        self.helper.write_text(f"""#!/bin/sh
+case "$*" in
+    dmon*) echo '#gpu, fb, smutil, smocc, mmaact, dram'
+           echo '7, 123, 68, 15, 21, 31' ;;
+    *clocks.current.sm*) echo '{devices[1]}, 7, 87, 123, 456, 120, 75, 2100, 6000, 40'
+                         echo '{devices[0]}, 4, 53, 200, 456, 90, 62, 1800, 6000, 20' ;;
+    *) echo "$$ $*" ;;
+esac
+exec sleep 30
+""")
         self.helper.chmod(0o700)
         self.restart()
 
@@ -154,6 +164,197 @@ subprocess.run([sys.executable, "-c", "import os; print(sorted(os.sched_getaffin
             finally:
                 stop(proc)
 
+    def test_manual_holds(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "3,1"
+        self.restart()
+        first = cli("hold", "--name", "notebook")["Hold"]
+        self.assertEqual(first["status"], "running")
+        self.assertEqual(first["cuda_visible_devices"], devices[1])
+        self.assertTrue(first["manual"])
+        second = cli("hold")["Hold"]
+        self.assertEqual(second["cuda_visible_devices"], devices[0])
+        pending = cli("hold", "--gpus", 2)["Hold"]
+        self.assertEqual(pending["status"], "queued")
+        self.assertNotIn("cuda_visible_devices", pending)
+        for folder in ("jobs", "records"):
+            self.assertFalse(list((self.data / folder).iterdir()))
+        self.assertIn(b"Held", subprocess.check_output([binary, "top", "--once"], timeout=3))
+        for args in (["hold", "--gpus", "3"], ["hold", "--gpus", "0"],
+                     ["cancel", str(first["id"])], ["cancel", str(pending["id"])]):
+            self.assertNotEqual(subprocess.run([binary, *args], capture_output=True, timeout=3).returncode, 0)
+        with subprocess.Popen([binary, "wait", str(pending["id"])], stdout=subprocess.PIPE) as waiter:
+            cli("release", first["id"])
+            self.assertEqual(info(pending["id"])["status"], "queued")
+            cli("release", second["id"])
+            granted = json.loads(waiter.communicate(timeout=3)[0])["Wait"]
+            self.assertEqual(granted["cuda_visible_devices"], ",".join(reversed(devices)))
+        self.assertEqual(cli("wait", pending["id"])["Wait"], granted)
+        job, _ = submit("pass", gpus=1)
+        self.assertEqual(info(job)["status"], "queued")
+        self.assertNotEqual(subprocess.run([binary, "release", str(job)], capture_output=True, timeout=3).returncode, 0)
+        cli("release", pending["id"])
+        self.assertEqual(info(pending["id"])["outcome"], "released")
+        cli("wait", job)
+        cpu = cli("hold", "--cpus", 2, "--memory", 4)["Hold"]
+        self.assertEqual(cpu["gpus"], 0)
+        self.assertEqual(cli("status")["Status"]["reserved"], dict(cpus=2, mem_gb=4, gpus=0))
+        withdrawn = cli("hold", "--cpus", 1)["Hold"]
+        cli("release", withdrawn["id"])
+        self.assertEqual(info(withdrawn["id"])["status"], "cancelled")
+        self.restart()
+        self.assertEqual([j["id"] for j in cli("ls")["Ls"]["jobs"]], [job])
+        self.assertTrue(info(job)["previous_session"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    def test_host_metrics_while_idle(self):
+        log = self.data / "host.jsonl"
+        wait_for(lambda: log.exists() and len(log.read_text().splitlines()) >= 2)
+        host = cli("status")["Status"]["host"]
+        self.assertEqual(host["gpus"][1]["tensor_active"], 21)
+        self.assertEqual(host["gpus"][0]["sm_mhz"], 1800)
+        self.assertIsNone(host["gpus"][0]["sm_util"])
+        self.assertTrue(0 <= host["cpu_percent"] <= 100)
+        self.assertLessEqual(host["memory_bytes"], host["memory_total_bytes"])
+        self.assertEqual(len(host["load"]), 3)
+        self.assertIn(b"Host ", subprocess.check_output([binary, "top", "--once"], timeout=3))
+        self.assertNotIn("GPU-", log.read_text())
+        self.assertEqual(json.loads(log.read_text().splitlines()[0])["cpu_percent"], None)
+        stop(self.daemon)
+        log.unlink()
+        log.mkdir()
+        self.helper.write_text("#!/bin/sh\nexit 1\n")
+        with tempfile.TemporaryFile() as errors:
+            self.restart(stderr=errors)
+            wait_for(lambda: cli("status")["Status"]["host"] is not None)
+            self.assertEqual(cli("status")["Status"]["host"]["gpus"], [None, None])
+            job, _ = submit("pass")
+            cli("wait", job)
+            stop(self.daemon)
+            errors.seek(0)
+            self.assertIn(b"cannot record samples", errors.read())
+
+    def test_read_only_monitors(self):
+        # Custom data directory, job in every stage, and a private launch diagnostic.
+        failed, _ = submit("pass", 'python="/private/missing/python"')
+        wait_for(lambda: info(failed)["status"] == "failed")
+        active, work = submit("import time; time.sleep(30)", cpus=2, gpus=1)
+        queued, _ = submit("pass")
+        cli("priority", queued, -3)
+        cli("stage")
+        sample = work / ".rlurmd/metrics.csv"
+        wait_for(lambda: sample.exists() and ",sample," in sample.read_text())
+        snapshot = cli("status")["Status"]
+        self.assertEqual(snapshot["capacity"], {"cpus": 2, "mem_gb": 4, "gpus": 2})
+        self.assertEqual(snapshot["reserved"], {"cpus": 2, "mem_gb": 1, "gpus": 1})
+        views = {j["id"]: j for j in snapshot["jobs"]}
+        self.assertEqual(views[active]["gpu_slots"], [0])
+        self.assertIsNone(views[queued]["started_ms"])
+        self.assertIsNotNone(views[failed]["finished_ms"])
+        terminal = subprocess.check_output([binary, "top", "--once"], text=True, timeout=5)
+        self.assertIn("1 running", terminal)
+        self.assertLess(terminal.index(str(active)), terminal.index(str(queued)))
+
+        hold = cli("hold")["Hold"]["id"]
+        viewer = subprocess.Popen(
+            [binary, "web", "--port", "0", "--allow-host", "paul"],
+            stdout=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(viewer.stdout.close)
+        self.addCleanup(stop, viewer)
+        self.assertTrue(select.select([viewer.stdout], [], [], 3)[0])
+        url = viewer.stdout.readline().strip().split()[-1]
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        port = int(url.rstrip("/").rsplit(":", 1)[1])
+
+        def request(path, method="GET", host="127.0.0.1", revision=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                headers = {"Host": host}
+                if revision is not None:
+                    headers["X-Rlurmd-History"] = str(revision)
+                conn.request(method, path, headers=headers)
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        wait_for(lambda: request("/api/status")[0] == 200)
+        self.assertIn(b"Job monitor", request("/")[1])
+        self.assertEqual(request("/api/status", host="paul:8766")[0], 200)
+        if sys.platform == "linux":
+            wait_for(lambda: bool(json.loads(request("/api/host")[1])))
+            history = request("/api/host")[1]
+            self.assertIn(b"memory_total_bytes", history)
+            self.assertNotIn(b"GPU-", history)
+        self.assertEqual(request("/api/host", "POST")[0], 405)
+        self.assertEqual(request("/api/status", host="unrelated.invalid")[0], 403)
+        status, body = request("/api/status")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"jobs_dir", body)
+        self.assertNotIn(b"/private", body)
+        self.assertEqual(len(json.loads(body)["jobs"]), 5)
+        self.assertNotIn(b"cuda_visible_devices", body)
+        self.assertEqual(request(f"/api/jobs/{hold}/metrics")[0], 404)
+        status, body = request(f"/api/jobs/{active}/metrics")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(json.loads(body)["samples"]), 2)
+        for path in (f"/api/jobs/{queued}/metrics", "/api/jobs/0/metrics",
+                     f"/api/jobs/{active}/log.out", "/submit", "/cancel", "/api/submit"):
+            self.assertEqual(request(path)[0], 404)
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            self.assertEqual(request("/api/status", method)[0], 405)
+        self.assertEqual(info(queued)["status"], "queued")
+        stop(self.daemon)
+        wait_for(lambda: request("/api/status")[0] == 503)
+        self.restart()
+        wait_for(lambda: request("/api/status")[0] == 200)
+        restored = json.loads(request("/api/status")[1])
+        jobs = {j["id"]: j for j in restored["jobs"]}
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual(restored["active_count"], 0)
+        revision = restored["history_revision"]
+        self.assertEqual(json.loads(request("/api/status", revision=revision)[1])["jobs"], [])
+        self.assertEqual(jobs[active]["status"], "cancelled")
+        self.assertEqual(jobs[active]["gpu_slots"], [0])
+        self.assertEqual(jobs[queued]["status"], "abandoned")
+        self.assertTrue(all(j["previous_session"] for j in jobs.values()))
+        self.assertNotIn("/private", json.dumps(jobs))
+        self.assertEqual(request(f"/api/jobs/{active}/metrics")[0], 200)
+        self.assertEqual(request(f"/api/jobs/{queued}/metrics")[0], 404)
+        new, _ = submit("pass")
+        cli("wait", new)
+        wait_for(lambda: len(json.loads(request("/api/status", revision=revision)[1])["jobs"]) == 5)
+
+    def test_reload_history(self):
+        job, _ = submit("pass")
+        cli("wait", job)
+        stop(self.daemon)
+        records = self.data / "records"
+        record = records / f"{job}.json"
+        current = json.loads(record.read_text())
+        self.assertTrue(current["submitted_ms"] <= current["started_ms"] <= current["finished_ms"])
+        legacy = {k:current[k] for k in ("id","name","status","cpus","mem_gb","gpus","outcome","priority")}
+        record.write_text(json.dumps(legacy))
+        (records / "42.json").write_text(json.dumps(dict(legacy, id=42, status="running", outcome=None)))
+        (records / "43.json").write_text("invalid")
+        (records / "44.json").write_text(json.dumps(legacy))
+        (records / "45.json").symlink_to(record)
+        os.mkfifo(records / "46.json")
+        (records / "47.json").write_bytes(b" " * (1024**2+1))
+        with tempfile.TemporaryFile() as log:
+            self.restart(stderr=log)
+            self.assertEqual(info(42)["status"], "interrupted")
+            self.assertEqual(cli("wait", job)["Wait"]["status"], "done")
+            self.assertEqual(len(cli("ls")["Ls"]["jobs"]), 2)
+            self.assertEqual(cli("status")["Status"]["reserved"]["cpus"], 0)
+            self.assertFalse((self.data / "jobs/42").exists())
+            self.assertEqual(json.loads(record.read_text()), legacy)
+            record.unlink()
+            self.assertEqual(info(job)["status"], "done")
+            stop(self.daemon)
+            log.seek(0)
+            self.assertEqual(log.read().count(b"skipping invalid history record"), 5)
+
     def test_slow_client(self):
         with socket.socket(socket.AF_UNIX) as slow:
             slow.connect(self.socket)
@@ -191,11 +392,15 @@ time.sleep(30)
         assert b"daemon stopped" in queued_error
         wait_for(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0)
         self.restart()
-        assert not cli("ls")["Ls"]["jobs"]
+        self.assertEqual(info(first)["status"], "cancelled")
+        self.assertEqual(info(second)["status"], "abandoned")
+        self.assertEqual(cli("status")["Status"]["reserved"], dict(cpus=0, mem_gb=0, gpus=0))
         (self.data / "records" / f"{second}.tmp").touch()
         cli("submit", second)
         wait_for(lambda: info(second)["status"] == "failed")
         assert info(second)["priority"] == 0
+        self.assertEqual(sum(j["id"] == second for j in cli("ls")["Ls"]["jobs"]), 1)
+        self.assertFalse(info(second).get("previous_session", False))
         assert json.loads((self.data / "records" / f"{second}.json").read_text())["status"] == "failed"
         assert info(second)["outcome"] == {"exit": 7}
         assert (out / "result").read_text() == "ok"

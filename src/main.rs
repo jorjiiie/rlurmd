@@ -2,6 +2,7 @@ mod client;
 mod commands;
 mod daemon;
 mod model;
+mod monitor;
 mod paths;
 mod protocol;
 

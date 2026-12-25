@@ -10,6 +10,8 @@ mod affinity;
 mod cgroup;
 pub use cgroup::CgroupOptions;
 mod devices;
+mod history;
+mod host;
 pub(crate) mod instrumentation;
 mod job;
 mod job_config;
@@ -64,6 +66,7 @@ enum Action {
 
 struct Daemon<R> {
     queue: Queue,
+    host: host::Monitor,
     runner: R,
     tasks: JoinSet<(u64, Result<Completion>)>,
     active: HashMap<u64, Active>,
@@ -74,6 +77,7 @@ impl<R: Runner> Daemon<R> {
     fn new(queue: Queue, runner: R) -> Self {
         Self {
             queue,
+            host: host::Monitor::default(),
             runner,
             tasks: JoinSet::new(),
             active: HashMap::new(),
@@ -106,11 +110,30 @@ impl<R: Runner> Daemon<R> {
 
     fn dispatch(&mut self, request: Request) -> Result<Action> {
         let response = match request {
+            Request::Hold { name, resources } => {
+                let id = self.queue.hold(name, resources)?;
+                self.schedule()?;
+                Response::Hold(self.queue.info(id)?)
+            }
+            Request::Release(id) => {
+                self.queue.release(id)?;
+                self.notify(id);
+                Response::Updated
+            }
             Request::Stage => Response::Stage(self.queue.stage()?),
             Request::Submit(options) => {
                 self.queue.submit(options)?;
                 Response::Submit(SubmitResponse {})
             }
+            Request::Status | Request::Monitor(_) => {
+                let mut status = match request {
+                    Request::Monitor(revision) => self.queue.snapshot(revision),
+                    _ => self.queue.status(),
+                };
+                status.host = self.host.latest();
+                Response::Status(Box::new(status))
+            }
+            Request::HostHistory => Response::HostHistory(self.host.history()),
             Request::Ls => Response::Ls(LsResponse {
                 jobs: self.queue.list(),
             }),
@@ -125,7 +148,9 @@ impl<R: Runner> Daemon<R> {
                     job.status != JobStatus::Staging,
                     "job {id} has not been submitted"
                 );
-                if matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+                if job.status == JobStatus::Queued
+                    || (!job.manual && job.status == JobStatus::Running)
+                {
                     self.waiters.retain(|(_, reply)| !reply.is_closed());
                     anyhow::ensure!(
                         self.waiters.len() < server::max_waiters(),
@@ -154,7 +179,14 @@ impl<R: Runner> Daemon<R> {
     }
 
     fn schedule(&mut self) -> Result<()> {
-        while let Some(job) = self.queue.schedule()? {
+        while let Some(next) = self.queue.schedule(|slots| self.runner.cuda(slots))? {
+            let job = match next {
+                job::Scheduled::Granted(id) => {
+                    self.notify(id);
+                    continue;
+                }
+                job::Scheduled::Process(job) => job,
+            };
             let id = job.id;
             let (tx, rx) = oneshot::channel();
             match self.runner.start(&job, rx) {
@@ -191,7 +223,8 @@ impl<R: Runner> Daemon<R> {
                 warn!("{message}");
                 self.queue
                     .finish(id, Outcome::RunnerError(message.clone()))?;
-                for blocked in self.queue.fail_blocked() {
+                for blocked in self.queue.blocked() {
+                    self.queue.fail_blocked(blocked)?;
                     self.notify(blocked);
                 }
                 Response::Error(message)
@@ -279,6 +312,7 @@ pub async fn run(
         .create(&data)?;
     let affinity = affinity::Affinity::reserve(config.reserve_cores, &mut config.cores)?;
     let devices = devices::Devices::discover(config.gpus).await?;
+    let gpu_mask = devices.select(&(0..config.gpus).collect::<Vec<_>>());
     let mut daemon = Daemon::new(
         Queue::new(data.canonicalize()?, config)?,
         ProcessRunner {
@@ -288,6 +322,9 @@ pub async fn run(
             sample_ms,
         },
     );
+    if cfg!(target_os = "linux") {
+        daemon.host.start(&data, &gpu_mask);
+    }
     let result = daemon.serve(&mut server).await;
     let shutdown = daemon.shutdown().await;
     for (_, reply) in daemon.waiters.drain(..) {

@@ -2,13 +2,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Resources {
-    pub cpus: usize,
-    pub mem_gb: usize,
-    pub gpus: usize,
-}
+pub(super) use crate::model::Resources;
 
 impl Resources {
     pub fn remaining(self, used: Self) -> Self {

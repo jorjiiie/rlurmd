@@ -8,16 +8,28 @@ pub struct CancelJobOptions {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
+    Hold {
+        name: String,
+        resources: crate::model::Resources,
+    },
+    Release(u64),
     Wait(u64),
-    Priority { id: u64, priority: i32 },
+    Priority {
+        id: u64,
+        priority: i32,
+    },
     Stage,
     Submit(SubmitJobOptions),
     Cancel(CancelJobOptions),
     Ls,
+    Status,
+    Monitor(Option<u64>),
+    HostHistory,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
+    Hold(JobInfo),
     Wait(JobInfo),
     Updated,
     Error(String),
@@ -25,6 +37,8 @@ pub enum Response {
     Submit(SubmitResponse),
     Cancel,
     Ls(LsResponse),
+    Status(Box<crate::model::Status>),
+    HostHistory(Vec<crate::model::HostSample>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

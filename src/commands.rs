@@ -57,6 +57,8 @@ enum Command {
         u64,
     ),
     Client(Request),
+    Top(bool),
+    Web(u16, Vec<String>),
 }
 
 impl Command {
@@ -107,7 +109,7 @@ impl Command {
             .map(|_| Command::Client(Request::Ls))
             .to_options()
             .command("ls")
-            .help("List jobs in this session");
+            .help("List active jobs and retained history");
         let submit = protocol::SubmitJobOptions::parser()
             .map(|args| Command::Client(Request::Submit(args)))
             .to_options()
@@ -119,19 +121,69 @@ impl Command {
             .command("cancel")
             .help("Cancel a queued or running job");
         let id = bpaf::positional::<u64>("ID");
+        let cpus = bpaf::long("cpus").argument::<usize>("COUNT").fallback(0);
+        let memory = bpaf::long("memory").argument::<usize>("GiB").fallback(0);
+        let gpus = bpaf::long("gpus").argument::<usize>("COUNT").optional();
+        let name = bpaf::long("name")
+            .argument::<String>("NAME")
+            .fallback("manual".into());
+        let hold = construct!(cpus, memory, gpus, name)
+            .map(|(cpus, mem_gb, gpus, name)| {
+                Command::Client(Request::Hold {
+                    name,
+                    resources: crate::model::Resources {
+                        cpus,
+                        mem_gb,
+                        gpus: gpus.unwrap_or(usize::from(cpus == 0 && mem_gb == 0)),
+                    },
+                })
+            })
+            .to_options()
+            .command("hold")
+            .help("Queue a manual reservation (default one GPU)");
+        let release = id
+            .clone()
+            .map(|id| Command::Client(Request::Release(id)))
+            .to_options()
+            .command("release")
+            .help("Release a manual reservation or withdraw a pending one");
         let wait = id
             .clone()
             .map(|id| Command::Client(Request::Wait(id)))
             .to_options()
             .command("wait")
-            .help("Wait for a submitted job and print its final status");
+            .help("Wait for job completion or a manual reservation grant");
         let value = bpaf::any::<i32, _, _>("PRIORITY", Some);
         let priority = construct!(id, value)
             .map(|(id, priority)| Command::Client(Request::Priority { id, priority }))
             .to_options()
             .command("priority")
             .help("Change a queued job’s priority");
-        construct!([daemon, stage, ls, submit, cancel, priority, wait])
+        let top = bpaf::long("once")
+            .help("Print one snapshot and exit")
+            .switch()
+            .map(Command::Top)
+            .to_options()
+            .command("top")
+            .help("Watch scheduler reservations and jobs");
+        let port = bpaf::long("port").argument::<u16>("PORT").fallback(8766);
+        let hosts = bpaf::long("allow-host")
+            .help("Additional HTTP hostname for a reverse proxy (repeatable)")
+            .argument::<String>("NAME")
+            .many();
+        let web = construct!(port, hosts)
+            .map(|(port, hosts)| Command::Web(port, hosts))
+            .to_options()
+            .command("web")
+            .help("Serve the read-only dashboard on 127.0.0.1 (default port 8766)");
+        let status = bpaf::pure(())
+            .map(|_| Command::Client(Request::Status))
+            .to_options()
+            .command("status")
+            .help("Print a JSON scheduler snapshot");
+        construct!([
+            daemon, stage, ls, submit, hold, release, cancel, priority, wait, top, web, status
+        ])
     }
 }
 
@@ -140,16 +192,26 @@ pub fn run() -> anyhow::Result<()> {
         Command::Daemon(config, dir, groups, sample_ms) => {
             daemon::run(config, dir, groups, sample_ms)
         }
+        Command::Top(once) => crate::monitor::top(once),
+        Command::Web(port, hosts) => crate::monitor::web(port, hosts),
         Command::Client(request) => {
             let response = client::send(request)?;
             if let protocol::Response::Error(message) = response {
                 anyhow::bail!("{message}")
             }
             println!("{}", serde_json::to_string(&response)?);
-            if let protocol::Response::Wait(job) = response
-                && job.status != protocol::JobStatus::Done
-            {
-                anyhow::bail!("job {} ended with status {:?}", job.id, job.status);
+            if let protocol::Response::Wait(job) = response {
+                let expected = if job.manual {
+                    protocol::JobStatus::Running
+                } else {
+                    protocol::JobStatus::Done
+                };
+                anyhow::ensure!(
+                    job.status == expected,
+                    "job {} ended with status {:?}",
+                    job.id,
+                    job.status
+                );
             }
             Ok(())
         }

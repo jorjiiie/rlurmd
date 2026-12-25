@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
+rustix = { version = "1", features = ["fs"] }
 anyhow = "1.0.104"
 bpaf = "0.9.29"
 fastrand = "2"

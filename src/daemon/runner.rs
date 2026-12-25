@@ -19,6 +19,7 @@ pub enum Completion {
 }
 
 pub trait Runner {
+    fn cuda(&self, slots: &[usize]) -> String;
     fn start(
         &mut self,
         job: &Launch,
@@ -34,12 +35,15 @@ pub struct ProcessRunner {
 }
 
 impl Runner for ProcessRunner {
+    fn cuda(&self, slots: &[usize]) -> String {
+        self.devices.select(slots)
+    }
     fn start(
         &mut self,
         job: &Launch,
         cancel: oneshot::Receiver<()>,
     ) -> Result<impl Future<Output = Result<Completion>> + Send + 'static> {
-        let devices = self.devices.select(&job.devices);
+        let devices = self.cuda(&job.devices);
         let result = Task::start(job, &devices, self);
         let id = job.id;
         let sample_ms = self.sample_ms;
