@@ -13,6 +13,18 @@ use tokio::{
     time::timeout,
 };
 
+// Keep at least half the descriptor budget for the runtime, jobs and helpers.
+// sysconf returns -1 if no limit is available. Use a conservative fallback.
+pub(super) fn max_clients() -> usize {
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    (usize::try_from(limit).unwrap_or(64) / 2).clamp(1, 256)
+}
+
+// Leave room for short requests such as cancel even with long-running jobs.
+pub(super) fn max_waiters() -> usize {
+    max_clients() * 3 / 4
+}
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 type Pending = (Request, oneshot::Sender<Response>);
 
@@ -92,14 +104,15 @@ impl Server {
     }
 
     pub async fn serve(&mut self, tx: tokio::sync::mpsc::Sender<Pending>) -> Result<()> {
+        let limit = max_clients();
         let clients = &mut self.clients;
         loop {
             tokio::select! {
-                result = self.listener.accept(), if clients.len() < 64 => {
+                result = self.listener.accept(), if clients.len() < limit => {
                     match result {
                         Ok((stream,_))=>{ clients.spawn(connection(stream,tx.clone())); }
                         Err(error)=>{
-                            eprintln!("socket accept failed: {error}");
+                            warn!("socket accept failed: {error}");
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
@@ -107,8 +120,8 @@ impl Server {
                 Some(result) = clients.join_next(), if !clients.is_empty() => {
                     match result {
                         Ok(Ok(()))=>{},
-                        Ok(Err(error))=>eprintln!("client connection: {error:#}"),
-                        Err(error)=>eprintln!("client task: {error}"),
+                        Ok(Err(error))=>warn!("client connection: {error:#}"),
+                        Err(error)=>warn!("client task: {error}"),
                     }
                 }
             }

@@ -32,18 +32,30 @@ impl daemon::Config {
         let memory = bpaf::long("memory")
             .help("Available RAM in GB")
             .argument("GB");
-        let cores = bpaf::long("cores").argument("COUNT");
+        let cores = bpaf::long("cores")
+            .help("Scheduling capacity in logical CPU threads")
+            .argument("COUNT");
+        let reserve_cores = bpaf::long("reserve-cores")
+            .help("Exclude N physical cores and their SMT siblings from Linux jobs")
+            .argument("N")
+            .fallback(0);
         let gpus = bpaf::long("gpus").argument("COUNT").fallback(0);
         bpaf::construct!(Self {
             memory,
             cores,
+            reserve_cores,
             gpus
         })
     }
 }
 
 enum Command {
-    Daemon(daemon::Config, Option<std::path::PathBuf>),
+    Daemon(
+        daemon::Config,
+        Option<std::path::PathBuf>,
+        daemon::CgroupOptions,
+        u64,
+    ),
     Client(Request),
 }
 
@@ -54,8 +66,35 @@ impl Command {
             .argument::<std::path::PathBuf>("PATH")
             .optional();
         let config = daemon::Config::parser();
-        let daemon = construct!(config, dir)
-            .map(|(config, dir)| Command::Daemon(config, dir))
+        let delegated = bpaf::long("delegated")
+            .help("Manage the daemon's dedicated delegated Linux cgroup v2 subtree")
+            .switch();
+        let memory = bpaf::long("enforce-memory")
+            .help("Limit each job to its requested RAM in GiB")
+            .switch();
+        let cpu = bpaf::long("enforce-cpu")
+            .help("Limit each job to its requested CPU bandwidth")
+            .switch();
+        let pids = bpaf::long("pids-limit")
+            .help("Maximum tasks (including threads) per job")
+            .argument::<usize>("COUNT")
+            .optional();
+        let groups = construct!(daemon::CgroupOptions {
+            delegated,
+            memory,
+            cpu,
+            pids
+        });
+        let sample_ms = bpaf::long("sample-ms")
+            .help("Resource sampling interval in milliseconds (default 250, GPU unchanged)")
+            .argument::<u64>("MS")
+            .guard(
+                |v| (100..=60_000).contains(v),
+                "expected 100 to 60000 milliseconds",
+            )
+            .fallback(250);
+        let daemon = construct!(config, dir, groups, sample_ms)
+            .map(|(config, dir, groups, sample_ms)| Command::Daemon(config, dir, groups, sample_ms))
             .to_options()
             .command("daemon")
             .help("Run the scheduler");
@@ -98,7 +137,9 @@ impl Command {
 
 pub fn run() -> anyhow::Result<()> {
     match Command::parser().run() {
-        Command::Daemon(config, dir) => daemon::run(config, dir),
+        Command::Daemon(config, dir, groups, sample_ms) => {
+            daemon::run(config, dir, groups, sample_ms)
+        }
         Command::Client(request) => {
             let response = client::send(request)?;
             if let protocol::Response::Error(message) = response {

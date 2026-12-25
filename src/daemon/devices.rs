@@ -15,24 +15,28 @@ impl Devices {
                     .map_err(|_| anyhow::anyhow!("invalid CUDA_VISIBLE_DEVICES"))
             })
             .transpose()?;
-        let pool = Self::parse(count, mask.as_deref())?;
-        if pool.0[0].starts_with("GPU-") {
-            return Ok(pool);
+        let requested = mask.as_deref().map(|m| Self::parse(count, m)).transpose()?;
+        // Ask CUDA in a disposable process so ordinals follow the inherited
+        // mask and CUDA_DEVICE_ORDER, independent of nvidia-smi ordering.
+        let resolved = Self::probe(count)
+            .await
+            .with_context(|| format!("cannot verify --gpus {count} with CUDA"))?;
+        if let Some(requested) = requested
+            && requested.0[0].starts_with("GPU-")
+        {
+            ensure!(
+                requested
+                    .0
+                    .iter()
+                    .zip(&resolved.0)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b)),
+                "CUDA device UUIDs do not match CUDA_VISIBLE_DEVICES"
+            );
         }
-        // CUDA ordinals and nvidia-smi indices can refer to different cards.
-        // Query the driver in a disposable process with the inherited mask.
-        match Self::resolve_ordinals(count).await {
-            Ok(resolved) => Ok(resolved),
-            Err(error) => {
-                eprintln!(
-                    "CUDA UUID lookup failed, retaining ordinals without GPU metrics: {error:#}"
-                );
-                Ok(pool)
-            }
-        }
+        Ok(resolved)
     }
 
-    async fn resolve_ordinals(count: usize) -> Result<Self> {
+    async fn probe(count: usize) -> Result<Self> {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             tokio::process::Command::new("python3")
@@ -41,21 +45,21 @@ impl Devices {
                 .kill_on_drop(true)
                 .output(),
         )
-        .await??;
+        .await
+        .context("CUDA probe timed out")?
+        .context("running python3 CUDA probe")?;
         ensure!(
             output.status.success(),
-            "{}",
+            "CUDA probe exited with {}: {}",
+            output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
         let ids = std::str::from_utf8(&output.stdout)?.trim();
         ensure!(ids.starts_with("GPU-"), "expected CUDA UUIDs");
-        Self::parse(count, Some(ids))
+        Self::parse(count, ids)
     }
 
-    fn parse(count: usize, mask: Option<&str>) -> Result<Self> {
-        let Some(mask) = mask else {
-            return Ok(Self((0..count).map(|i| i.to_string()).collect()));
-        };
+    fn parse(count: usize, mask: &str) -> Result<Self> {
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
         for token in mask.split(',').map(str::trim) {
@@ -106,11 +110,8 @@ impl Devices {
 
 #[test]
 fn respects_pool() {
-    assert_eq!(
-        Devices::parse(2, Some("3,1,0")).unwrap().select(&[1, 0]),
-        "1,3"
-    );
+    assert_eq!(Devices::parse(2, "3,1,0").unwrap().select(&[1, 0]), "1,3");
     for mask in ["", "-1", "1", "1,01", "3,3", "1,invalid"] {
-        assert!(Devices::parse(2, Some(mask)).is_err());
+        assert!(Devices::parse(2, mask).is_err());
     }
 }

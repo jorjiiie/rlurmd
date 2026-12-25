@@ -42,6 +42,7 @@ fn cancels_queued_jobs_by_name_or_id_and_keeps_them_visible() -> Result<()> {
 
 fn capacity() -> Config {
     Config {
+        reserve_cores: 0,
         memory: 128,
         cores: 16,
         gpus: 2,

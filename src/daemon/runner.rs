@@ -26,7 +26,12 @@ pub trait Runner {
     ) -> Result<impl Future<Output = Result<Completion>> + Send + 'static>;
 }
 
-pub struct ProcessRunner(pub super::devices::Devices);
+pub struct ProcessRunner {
+    pub(super) devices: super::devices::Devices,
+    pub(super) groups: cgroup::Groups,
+    pub(super) sample_ms: u64,
+    pub(super) affinity: super::affinity::Affinity,
+}
 
 impl Runner for ProcessRunner {
     fn start(
@@ -34,15 +39,16 @@ impl Runner for ProcessRunner {
         job: &Launch,
         cancel: oneshot::Receiver<()>,
     ) -> Result<impl Future<Output = Result<Completion>> + Send + 'static> {
-        let devices = self.0.select(&job.devices);
-        let result = Task::start(job, &devices);
+        let devices = self.devices.select(&job.devices);
+        let result = Task::start(job, &devices, self);
         let id = job.id;
+        let sample_ms = self.sample_ms;
         let dir = job.dir.clone();
         Ok(async move {
             match result {
                 Ok(task) => task.run(cancel).await,
                 Err(e) => {
-                    Instrumentation::start(id, &dir, None, "")
+                    Instrumentation::start(id, &dir, None, "", sample_ms)
                         .finish(b'l')
                         .await;
                     Ok(Completion::Finished(Outcome::LaunchError(format!("{e:#}"))))
@@ -60,7 +66,7 @@ struct Task {
 }
 
 impl Task {
-    fn start(job: &Launch, devices: &str) -> Result<Self> {
+    fn start(job: &Launch, devices: &str, runner: &ProcessRunner) -> Result<Self> {
         let dir = &job.dir;
         let python = &job.python;
         super::storage::check_entrypoint(dir)?;
@@ -73,13 +79,8 @@ impl Task {
             .stdin(Stdio::null())
             .stdout(File::create_new(dir.join("log.out")).context("opening log.out")?)
             .stderr(File::create_new(dir.join("log.err")).context("opening log.err")?);
-        let pending = std::env::var_os("RLURMD_CGROUP_ROOT")
-            .filter(|_| cfg!(target_os = "linux"))
-            .and_then(|root| {
-                cgroup::Pending::attach(std::path::Path::new(&root), job.id, &mut command)
-                    .map_err(|e| eprintln!("job {}: cgroup unavailable: {e}", job.id))
-                    .ok()
-            });
+        runner.affinity.apply(&mut command);
+        let pending = runner.groups.prepare(job, &mut command)?;
         let child = tokio::process::Command::from(command)
             .kill_on_drop(true)
             .spawn()
@@ -90,6 +91,7 @@ impl Task {
             dir,
             group.as_ref().map(cgroup::Group::path),
             devices,
+            runner.sample_ms,
         );
         Ok(Self {
             pgid: child.id().expect("new child has PID") as i32,

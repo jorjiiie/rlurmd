@@ -34,6 +34,7 @@ pub struct Launch {
     pub dir: PathBuf,
     pub python: String,
     pub devices: Vec<usize>,
+    pub(super) resources: Resources,
 }
 
 impl Job {
@@ -130,6 +131,7 @@ impl Job {
             id: self.id,
             dir: self.dir.clone(),
             python: spec.python.clone(),
+            resources: spec.resources,
             devices,
         })
     }

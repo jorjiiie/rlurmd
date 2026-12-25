@@ -1,4 +1,14 @@
+// Diagnostics must never unwind job cleanup, even if the log reader exits.
+macro_rules! warn {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
+mod affinity;
 mod cgroup;
+pub use cgroup::CgroupOptions;
 mod devices;
 pub(crate) mod instrumentation;
 mod job;
@@ -26,6 +36,7 @@ use tokio::{sync::oneshot, task::JoinSet};
 pub struct Config {
     pub(crate) memory: usize,
     pub(crate) cores: usize,
+    pub(crate) reserve_cores: usize,
     pub(crate) gpus: usize,
 }
 
@@ -116,7 +127,10 @@ impl<R: Runner> Daemon<R> {
                 );
                 if matches!(job.status, JobStatus::Queued | JobStatus::Running) {
                     self.waiters.retain(|(_, reply)| !reply.is_closed());
-                    anyhow::ensure!(self.waiters.len() < 48, "too many active waits");
+                    anyhow::ensure!(
+                        self.waiters.len() < server::max_waiters(),
+                        "too many active waits"
+                    );
                     return Ok(Action::Wait(id));
                 }
                 Response::Wait(job)
@@ -174,7 +188,7 @@ impl<R: Runner> Daemon<R> {
             Err(error) => {
                 let message =
                     format!("job {id}: runner failed, resources held until restart: {error:#}");
-                eprintln!("{message}");
+                warn!("{message}");
                 self.queue
                     .finish(id, Outcome::RunnerError(message.clone()))?;
                 for blocked in self.queue.fail_blocked() {
@@ -229,7 +243,7 @@ impl<R: Runner> Daemon<R> {
     async fn serve(&mut self, server: &mut Server) -> Result<()> {
         let mut terminate = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
-        let (tx, mut requests) = tokio::sync::mpsc::channel(64);
+        let (tx, mut requests) = tokio::sync::mpsc::channel(server::max_clients());
         let listener = server.serve(tx);
         tokio::pin!(listener);
         loop {
@@ -248,7 +262,12 @@ impl<R: Runner> Daemon<R> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn run(config: Config, dir: Option<PathBuf>) -> Result<()> {
+pub async fn run(
+    mut config: Config,
+    dir: Option<PathBuf>,
+    groups: CgroupOptions,
+    sample_ms: u64,
+) -> Result<()> {
     let root = crate::paths::runtime_dir()?;
     let mut server = Server::bind()?;
     let data = dir
@@ -258,10 +277,16 @@ pub async fn run(config: Config, dir: Option<PathBuf>) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(&data)?;
+    let affinity = affinity::Affinity::reserve(config.reserve_cores, &mut config.cores)?;
     let devices = devices::Devices::discover(config.gpus).await?;
     let mut daemon = Daemon::new(
         Queue::new(data.canonicalize()?, config)?,
-        ProcessRunner(devices),
+        ProcessRunner {
+            devices,
+            groups: groups.setup()?,
+            affinity,
+            sample_ms,
+        },
     );
     let result = daemon.serve(&mut server).await;
     let shutdown = daemon.shutdown().await;

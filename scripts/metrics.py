@@ -46,7 +46,7 @@ def rows(path, job_id):
                 if not isinstance(row, dict) or row.get("job_id") != job_id:
                     raise ValueError("unexpected job ID")
                 yield row
-            except (ValueError, csv.Error) as error:
+            except (ValueError, RecursionError, csv.Error) as error:
                 print(f"{path}:{number}: {error}", file=sys.stderr)
 
 
@@ -60,7 +60,7 @@ def metadata(root, job_id):
         return record
     except FileNotFoundError:
         return {}
-    except (ValueError, OSError) as error:
+    except (ValueError, RecursionError, OSError) as error:
         print(f"{path}: {error}", file=sys.stderr)
         return {}
 

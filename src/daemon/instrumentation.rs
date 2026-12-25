@@ -25,8 +25,16 @@ pub(crate) fn worker() -> Result<()> {
         .ok()
         .context("invalid id")?
         .parse()?;
+    let sample_ms = args
+        .next()
+        .and_then(|s| s.to_str()?.parse().ok())
+        .context("invalid sampling interval")?;
     let group = args.next();
-    resources::run(id, group.as_deref().map(Path::new))
+    resources::run(
+        id,
+        group.as_deref().map(Path::new),
+        Duration::from_millis(sample_ms),
+    )
 }
 
 struct Sampler {
@@ -35,12 +43,13 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn start(id: u64, dir: &Path, group: Option<&Path>) -> Result<Self> {
+    fn start(id: u64, dir: &Path, group: Option<&Path>, sample_ms: u64) -> Result<Self> {
         let (control, input) = UnixStream::pair()?;
         control.set_nonblocking(true)?;
         let child = Command::new(std::env::current_exe()?)
             .arg("__sample")
             .arg(id.to_string())
+            .arg(sample_ms.to_string())
             .args(group)
             .stdin(Stdio::from(OwnedFd::from(input)))
             .stdout(File::create_new(dir.join("metrics.csv"))?)
@@ -50,11 +59,11 @@ impl Sampler {
     }
     async fn finish(mut self, event: u8) {
         if let Err(e) = self.control.write_all(&[event]) {
-            eprintln!("sampler disconnected: {e}");
+            warn!("sampler disconnected: {e}");
         }
         if !matches!(timeout(Duration::from_secs(2),self.child.wait()).await,Ok(Ok(status)) if status.success())
         {
-            eprintln!("sampler did not finish cleanly");
+            warn!("sampler did not finish cleanly");
         }
     }
 }
@@ -65,23 +74,23 @@ pub struct Instrumentation {
 }
 
 impl Instrumentation {
-    pub fn start(id: u64, dir: &Path, group: Option<&Path>, devices: &str) -> Self {
+    pub fn start(id: u64, dir: &Path, group: Option<&Path>, devices: &str, sample_ms: u64) -> Self {
         let output = dir.join(".rlurmd");
         if let Err(e) = fs::create_dir_all(&output) {
-            eprintln!("job {id}: no metrics directory: {e}");
+            warn!("job {id}: no metrics directory: {e}");
             return Self {
                 sampler: None,
                 gpu: None,
             };
         }
-        let sampler = Sampler::start(id, &output, group)
-            .map_err(|e| eprintln!("job {id}: sampler: {e:#}"))
+        let sampler = Sampler::start(id, &output, group, sample_ms)
+            .map_err(|e| warn!("job {id}: sampler: {e:#}"))
             .ok();
         let gpu = if !devices.starts_with("GPU-") {
             None
         } else {
             gpu::Gpu::start(&output.join("gpu.csv"), devices)
-                .map_err(|e| eprintln!("job {id}: GPU metrics: {e:#}"))
+                .map_err(|e| warn!("job {id}: GPU metrics: {e:#}"))
                 .ok()
         };
         Self { sampler, gpu }

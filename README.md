@@ -33,13 +33,20 @@ the daemon sends its JSON reply and closes the connection.
 
 ## Running an experiment
 
+See the [job author guide](JOB-SPEC.md) for the execution contract and a
+working example. See [potential issues](potential-issues.md) for known failures
+and limitations.
+
 1. Run `rlurmd stage` to get a numeric ID and an absolute job directory.
 2. Write [job.toml](examples/job.toml) and `main.py` there. Optionally set
    `python` under `[job]` to an absolute interpreter path. The default is `python3`.
-3. Run `rlurmd submit ID`. The daemon runs Python from the job directory.
-   Relative outputs land there alongside `log.out` and `log.err`.
+3. Run `rlurmd submit ID`. Python runs in the job directory.
 4. Use `rlurmd ls` for session status, `rlurmd priority ID VALUE` to edit
    queued priority (for example, `rlurmd priority 42 -10`), and `rlurmd cancel ID` to cancel queued or running jobs.
+
+Relative paths in `main.py` resolve inside the job directory, alongside
+`log.out`, `log.err` and `.rlurmd/`. To keep experiment outputs elsewhere,
+use absolute paths in the script. The caller chooses how to organize them.
 
 The scheduler starts as many jobs as fit the configured CPU, RAM and GPU
 capacity. Among jobs that fit, higher priority wins and submission order
@@ -49,18 +56,21 @@ reservations through cancellation until their runner finishes cleanup.
 
 For example, with 8 cores, 32 GB and 2 GPUs, two jobs requesting 4 cores,
 16 GB and 1 GPU each can run together. Each gets a distinct device via
-`CUDA_VISIBLE_DEVICES`. CPU and RAM requests are reservations only. Jobs
-can exceed them. The daemon rejects requests above usable capacity.
+`CUDA_VISIBLE_DEVICES`. By default, CPU and RAM requests are reservations
+that jobs can exceed. Linux can enforce them with the flags below.
+The daemon rejects requests above usable capacity.
 
 For whole NVIDIA GPUs, the daemon uses the first `--gpus` entries in its
 inherited `CUDA_VISIBLE_DEVICES` mask. Use distinct numeric ordinals or
 full `GPU-...` UUIDs. With no mask the daemon starts at CUDA ordinal zero.
-For numeric assignments a short-lived Python helper asks the CUDA driver
-for UUIDs at startup. If lookup fails, jobs keep their original ordinals
-and GPU sampling is disabled because CUDA and nvidia-smi can disagree
-about device numbering. In that case the configured count is unverified.
-CPU-only jobs get an empty mask. Jobs run as the daemon user and can
-override their own environment. Only run trusted code.
+When `--gpus` is positive, a short-lived `python3` helper verifies the
+visible count and device UUIDs with the CUDA driver at startup. The daemon
+refuses to start if the probe fails, too few GPUs are visible, or the
+requested UUIDs disagree with CUDA. Jobs receive verified UUIDs because
+CUDA and nvidia-smi can disagree about device numbering. With `--gpus 0`
+(the default), startup skips the probe. CPU-only jobs get an empty mask.
+Jobs run as the daemon user and can override their own environment. Only
+run trusted code.
 
 ## Waiting for a job
 
@@ -71,13 +81,22 @@ The job's own exit code or signal is in `Wait.outcome`.
 
 Already finished jobs return immediately. Unknown and unsubmitted IDs
 return an error. Waits belong to the current daemon session. Disconnecting
-a waiter leaves the job running. Up to 48 waits can be active at once.
+a waiter leaves the job running.
+
+The daemon handles up to 256 simultaneous connections. Each uses one file
+descriptor. The connection limit drops to half the daemon's soft open-file
+limit if that is lower. Up to three quarters of the connection slots (192
+by default on hosts with at least 512 descriptors) can hold active waits.
+This leaves room for commands like `cancel` and `ls`. Excess waits receive
+an error. Jobs and monitoring helpers also consume descriptors.
 
 ## Lifecycle
 
 Jobs move from staging to queued to running. A launch error finishes the job
 with a diagnostic. A running job finishes with an exit code or signal.
-Exit zero means success. Queued and running jobs can also become cancelled.
+The runner stops remaining workers when `main.py` exits, even on success.
+Wait for required workers and check their results before exiting zero.
+Queued and running jobs can also become cancelled.
 Cancellation kills the job's process group. With a delegated Linux cgroup
 the runner also checks for remaining workers and uses `cgroup.kill` when
 available. Without a cgroup, detached workers can escape cancellation.
@@ -97,26 +116,96 @@ wait notifications still reflect the in-memory state. For a previously staged
 or queued job, run `rlurmd submit ID` again. This reads the current files
 and discards previous CLI overrides and priority edits.
 
+## Keeping physical cores available on Linux
+
+```sh
+rlurmd daemon --cores 16 --reserve-cores 2 --memory 64 --gpus 1
+```
+
+`--cores` is a scheduling ceiling in logical CPU threads. With
+`--reserve-cores N`, the daemon automatically reads Linux's
+`thread_siblings_list` topology at startup. It considers CPUs in its
+inherited affinity mask in ascending order, choosing the first N distinct
+physical cores and excluding all their hardware threads from job affinity.
+No CPU IDs or SMT settings are needed. On an eight-core, sixteen-thread
+host, reserving two full cores leaves twelve logical CPUs. The scheduler
+uses the smaller of that remaining count and `--cores`.
+
+Jobs share the remaining CPU mask. Subprocesses inherit it. The OS,
+daemon and monitoring helpers keep their original affinity. Jobs can
+explicitly change their own affinity, so this is intended for trusted
+workloads. No cgroup delegation is needed. Missing topology or a reservation
+that would leave no CPUs prevents startup. Omit the option or set it to zero
+to leave affinity and scheduling capacity unchanged.
+
+## Linux cgroup v2
+
+For automatic setup, start rlurmd in its own delegated systemd service.
+This example uses memory and task limits on a host that delegates both.
+
+```sh
+cargo build --release
+systemd-run --user --unit=rlurmd --collect -p Delegate=yes -p KillMode=mixed \
+  "$PWD/target/release/rlurmd" daemon --cores 16 --memory 64 --gpus 1 \
+  --reserve-cores 2 --delegated --enforce-memory --pids-limit 512
+```
+
+Adjust the capacity for the host. The user service uses the systemd user
+manager's environment. Pass `--setenv=CUDA_VISIBLE_DEVICES=0` before the
+executable to specify a mask. Use `journalctl --user -u rlurmd` for logs
+and `systemctl --user stop rlurmd` for a graceful stop.
+
+`--delegated` requires a dedicated cgroup containing only the daemon under
+`/sys/fs/cgroup`. It moves the daemon and future monitoring helpers into
+a manager subgroup and enables the available CPU, memory, I/O and pids
+controllers in the parent. Each job enters its own sibling group before
+exec. Workers inherit membership even if they start a new session. This
+mode requires successful cgroup setup even without the optional limits.
+
+| Daemon flag | Per-job behavior |
+| --- | --- |
+| `--enforce-memory` | Set `memory.max` to the effective `mem_gb` in GiB and enable group OOM killing. Swap has no separate job limit. |
+| `--enforce-cpu` | Set `cpu.max` to the requested CPU count over a 100 ms period. This limits aggregate CPU time without pinning workers to cores. |
+| `--pids-limit N` | Set `pids.max` to N tasks including the main process, workers and threads. Allow space for numerical libraries' thread pools. |
+
+Limits are independent. A missing requested controller prevents startup.
+For example, if the user manager delegates only memory and pids, omit
+`--enforce-cpu`. CPU time is still measured. With enforcement enabled,
+a failed limit write or migration fails the job before Python runs.
+These limits are intended for trusted jobs running as the daemon user.
+
+Alternatively, set `RLURMD_CGROUP_ROOT` to an existing writable delegated
+subtree instead of using `--delegated`. Enable the desired controllers in
+its `cgroup.subtree_control` and allow the daemon to migrate children there.
+With this variable alone and no enforcement flags, accounting remains
+best effort. If setup fails, the job runs with blank cgroup counters.
+With neither mechanism, the daemon uses process groups only.
+
 ## Job metrics
 
-Each job writes `.rlurmd/metrics.csv` inside its working directory. Rows
+Each job writes `.rlurmd/metrics.csv` inside its job directory. Rows
 include the job ID, Unix time and elapsed time in milliseconds, an event,
-and optional cgroup counters. A separate per-job rlurmd process writes start and terminal
-events and samples roughly once a second outside the job cgroup. The runner
-owns cleanup even if the sampler crashes. Missing samples or a missing final
-row can indicate a monitoring failure. The scheduler record holds the exit code, signal or launch error.
+and optional cgroup counters. A separate per-job rlurmd process writes start
+and terminal events outside the job cgroup. The runner owns cleanup even if
+the sampler crashes. Missing samples or a missing final row can indicate a
+monitoring failure. The scheduler record holds the exit code, signal or
+launch error.
 
-For Linux cgroup v2 accounting, set `RLURMD_CGROUP_ROOT` on the daemon to
-an existing writable delegated subtree. The daemon user needs permission
-to create children and migrate jobs from the daemon's cgroup. Enable the
-memory and I/O controllers in the parent for those counters. rlurmd does
-not configure delegation or enforce quotas. Each child joins its job
-cgroup before exec, so ordinary descendants are accounted for together.
-If setup or migration fails, the daemon logs a warning and runs the job
-with blank cgroup counters. Timing and GPU monitoring remain independent.
+The daemon's `--sample-ms` sets the interval between resource samples
+(100–60000 ms, default 250 for roughly 4 Hz). Use `--sample-ms 1000` for 1 Hz.
+GPU polling stays at 1 Hz. Terminal events wake the sampler immediately.
+Use actual elapsed times for rates since collection takes time.
 
-CPU time (microseconds), OOM kills and device I/O bytes are cumulative.
-Memory usage and peak are bytes. Unavailable counters are empty CSV fields.
+| Measurement | Interpretation |
+| --- | --- |
+| CPU total, user, system and throttled time | Cumulative microseconds. Divide the change in `cpu_usec` by 1000 times the change in `elapsed_ms` for average logical CPUs used. |
+| Memory | Current, peak, anonymous and file-backed bytes. Current usage can drop after workers exit. |
+| Major page faults, OOM kills, task limit hits | Cumulative events. `tasks` is an instantaneous count including threads. |
+| Device I/O | Cumulative bytes and operations summed across devices when the I/O controller is available. |
+| CPU, memory and I/O stalls | Cumulative [pressure stall information](https://docs.kernel.org/accounting/psi.html) in microseconds (`some`, at least one task stalled). |
+
+Unavailable counters are empty CSV fields. Use `--samples` to examine
+changes over time, including gauges while workers are still alive.
 The reporting script reads both CSV and legacy JSONL files, preferring CSV.
 It emits JSON with nulls for missing values.
 
@@ -133,7 +222,7 @@ Both read local files without a daemon or separate metrics database.
 Malformed rows and invalid headers are reported on stderr. An incomplete
 last line is ignored while the sampler is writing it.
 
-GPU jobs with resolved device UUIDs run one `nvidia-smi` helper at 1 Hz for the assigned
+GPU jobs run one `nvidia-smi` helper at 1 Hz for the assigned
 devices. It writes timestamps, device IDs, utilization, memory use and power
 to `.rlurmd/gpu.csv`. These are device-wide measurements. Diagnostics go to
 `gpu.err`. Missing or failed GPU monitoring leaves the job running. CPU-only
@@ -155,5 +244,7 @@ submitting. The runner creates them exclusively to avoid overwriting files.
 Run `cargo test` for unit tests, then `cargo build && python3 tests/daemon.py`
 for end-to-end tests. These start private daemons in temporary directories,
 simulate CUDA and nvidia-smi, and exercise cancellation, socket failures,
-sampler crashes and record corruption. Real GPU and delegated cgroup
-behavior still need validation on a Linux host.
+sampler crashes and record corruption. Run `python3 -B tests/cgroups.py` on a
+Linux host with systemd user delegation for memory and pids to exercise
+real limits, monitoring and detached worker cleanup in a temporary unit.
+Test real GPU behavior separately.

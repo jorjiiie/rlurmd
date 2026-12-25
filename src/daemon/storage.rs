@@ -52,7 +52,7 @@ impl Storage {
     // a completion notification or stop another running experiment.
     pub fn record_status(&self, info: &JobInfo) {
         if let Err(error) = self.write(info) {
-            eprintln!("job {}: cannot save record: {error:#}", info.id);
+            warn!("job {}: cannot save record: {error:#}", info.id);
         }
     }
     fn write(&self, info: &JobInfo) -> Result<()> {

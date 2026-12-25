@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import json
 import resource
+import select
 import signal
 import unittest
 from unittest.mock import patch
@@ -33,8 +34,8 @@ def limit_files():
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
 
 
-def start(root, limit=False):
-    proc = subprocess.Popen([binary, "daemon", "--dir", str(Path(root) / "data"), "--cores", "2", "--memory", "4", "--gpus", "2"], preexec_fn=limit_files if limit else None)
+def start(root, limit=False, stderr=None):
+    proc = subprocess.Popen([binary, "daemon", "--dir", str(Path(root) / "data"), "--cores", "2", "--memory", "4", "--gpus", "2"], stderr=stderr, preexec_fn=limit_files if limit else None)
     try:
         wait_for(lambda: subprocess.run([binary, "ls"], capture_output=True, timeout=2).returncode == 0)
     except Exception:
@@ -84,16 +85,74 @@ class DaemonTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("RLURMD_CGROUP_ROOT", None)
+        # Simulate CUDA discovery without changing the job interpreter.
+        python = self.root / "python3"
+        python.write_text(f"""#!/bin/sh
+if [ "$1" = "-I" ]; then
+    case "$CUDA_VISIBLE_DEVICES" in
+        3,1) echo "{devices[1]},{devices[0]}" ;;
+        4,2) echo "insufficient devices" >&2; exit 1 ;;
+        *) echo "{devices[0]},{devices[1]}" ;;
+    esac
+    exit 0
+fi
+exec "{sys.executable}" "$@"
+""")
+        python.chmod(0o700)
         self.helper = self.root / "nvidia-smi"
         self.helper.write_text('#!/bin/sh\necho "$$ $*"\nexec sleep 30\n')
         self.helper.chmod(0o700)
         self.restart()
 
-    def restart(self, limit=False):
+    def restart(self, limit=False, stderr=None):
         if hasattr(self, "daemon"):
             stop(self.daemon)
-        self.daemon = start(self.root, limit)
+        self.daemon = start(self.root, limit, stderr)
         self.addCleanup(stop, self.daemon)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux CPU topology")
+    def test_reserve_physical_cores(self):
+        topology = {}
+        for cpu in sorted(os.sched_getaffinity(0)):
+            path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            topology.setdefault(path.read_text(), set()).add(cpu)
+        cores = list(topology.values())
+        if len(cores) < 2:
+            self.skipTest("requires at least two physical cores")
+        stop(self.daemon)
+        args = [binary, "daemon", "--cores", "1024", "--memory", "4", "--reserve-cores"]
+        invalid = subprocess.run([*args, str(len(cores))], capture_output=True, timeout=3)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(b"leaves no CPUs", invalid.stderr)
+        for reserved, allowed in [
+            (min(2, len(cores) - 1), os.sched_getaffinity(0)),
+            (1, cores[0] | {max(cores[-1])}),
+        ]:
+            expected = sorted(allowed.difference(*cores[:reserved]))
+            proc = subprocess.Popen([*args, str(reserved)],
+                                    preexec_fn=lambda: os.sched_setaffinity(0, allowed))
+            try:
+                wait_for(lambda: subprocess.run([binary, "ls"], capture_output=True, timeout=2).returncode == 0)
+                job, path = submit("""
+import os, subprocess, sys
+print(sorted(os.sched_getaffinity(0)))
+subprocess.run([sys.executable, "-c", "import os; print(sorted(os.sched_getaffinity(0)))"], check=True)
+""", cpus=len(expected))
+                cli("wait", job)
+                self.assertEqual(list(map(json.loads, (path / "log.out").read_text().splitlines())),
+                                 [expected, expected])
+                self.assertEqual(os.sched_getaffinity(proc.pid), allowed)
+                staged = cli("stage")["Stage"]
+                folder = Path(staged["dir"])
+                (folder / "job.toml").write_bytes((path / "job.toml").read_bytes())
+                (folder / "main.py").touch()
+                excess = subprocess.run(
+                    [binary, "submit", str(staged["id"]), "--cpus", str(len(expected) + 1)],
+                    capture_output=True, timeout=3,
+                )
+                self.assertIn(b"exceeds usable daemon capacity", excess.stderr)
+            finally:
+                stop(proc)
 
     def test_slow_client(self):
         with socket.socket(socket.AF_UNIX) as slow:
@@ -176,28 +235,27 @@ time.sleep(30)
         self.assertEqual(self.events(), {long_job: "cancelled", peer: "cancelled", queued: "done"})
 
     def test_cuda_ordinals(self):
-        # Stand in for the CUDA driver probe while preserving the job interpreter.
-        python = self.root / "python3"
-        python.write_text(f"""#!/bin/sh
-if [ "$1" = "-I" ]; then
-    [ "$CUDA_VISIBLE_DEVICES" = "3,1" ] || exit 1
-    echo "{devices[1]},{devices[0]}"
-    exit 0
-fi
-exec "{sys.executable}" "$@"
-""")
-        python.chmod(0o700)
         os.environ["CUDA_VISIBLE_DEVICES"] = "3,1"
         self.restart()
         job, path = submit("import os; print(os.environ['CUDA_VISIBLE_DEVICES'])", gpus=1)
         cli("wait", job)
         self.assertEqual((path / "log.out").read_text().strip(), devices[1])
-        os.environ["CUDA_VISIBLE_DEVICES"] = "4,2"
-        self.restart()
-        job, path = submit("import os; print(os.environ['CUDA_VISIBLE_DEVICES'])", gpus=1)
-        cli("wait", job)
-        self.assertEqual((path / "log.out").read_text().strip(), "4")
-        self.assertFalse((path / ".rlurmd" / "gpu.csv").exists())
+    def test_reject_unverified_gpus(self):
+        stop(self.daemon)
+        for mask, message in [
+            ("4,2", "insufficient devices"),
+            ("1,2,3", "--gpus exceeds"),
+            (",".join(reversed(devices)), "do not match"),
+        ]:
+            with self.subTest(mask=mask):
+                os.environ["CUDA_VISIBLE_DEVICES"] = mask
+                count = "3" if mask == "1,2,3" else "2"
+                result = subprocess.run(
+                    [binary, "daemon", "--cores", "2", "--memory", "4", "--gpus", count],
+                    capture_output=True, text=True, timeout=7,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_gpu_helpers(self):
         gpu_script = "import os,time; print(os.environ['CUDA_VISIBLE_DEVICES']); time.sleep(30)"
@@ -238,6 +296,8 @@ exec "{sys.executable}" "$@"
         assert (folder / "main.py").read_text() == "raise SystemExit(3)"
 
     def test_failed_record_write(self):
+        self.restart(stderr=subprocess.PIPE)
+        self.daemon.stderr.close()  # Even logging the storage error will fail.
         survivor, _ = submit("import time; time.sleep(30)")
         # Force the record write to fail only after the process has started.
         final, work = submit("""
@@ -256,6 +316,32 @@ while not Path("finish").exists():
         cli("cancel", survivor)
         rows = (work / ".rlurmd" / "metrics.csv").read_text().splitlines()
         assert ",done," in rows[-1]
+
+    def test_wait_capacity_leaves_room_for_cancel(self):
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        for limited, slots in [(False, 192), (True, 12)]:
+            if not limited and 0 < soft < 512:
+                continue
+            with self.subTest(limited=limited), ExitStack() as stack:
+                self.restart(limit=limited)
+                job, _ = submit("import time; time.sleep(30)")
+                clients = []
+                for _ in range(slots + 1):
+                    client = stack.enter_context(socket.socket(socket.AF_UNIX))
+                    client.settimeout(3)
+                    client.connect(self.socket)
+                    client.sendall((json.dumps({"Wait": job}) + "\n").encode())
+                    clients.append(client)
+                ready, _, _ = select.select(clients, [], [], 3)
+                self.assertEqual(len(ready), 1)
+                rejected = ready[0]
+                clients.remove(rejected)
+                self.assertIn(b"too many active waits", rejected.recv(4096))
+                self.assertEqual(info(job)["status"], "running")
+                cli("cancel", job)
+                for client in clients:
+                    with client.makefile() as stream:
+                        self.assertEqual(json.load(stream)["Wait"]["status"], "cancelled")
 
     def test_accept_under_file_pressure(self):
         self.restart(limit=True)
@@ -291,14 +377,37 @@ while not Path("finish").exists():
         wait_for(lambda: info(job)["status"] == "failed")
         self.assertIn("launch_error", info(job)["outcome"])
 
+    def test_legacy_metrics_isolate_damaged_rows_and_metadata(self):
+        for job in (1, 2):
+            directory = self.data / "jobs" / str(job) / ".rlurmd"
+            directory.mkdir(parents=True)
+            (directory / "metrics.jsonl").write_text(
+                "[" * 2000 + "]" * 2000 + "\n" + json.dumps({"job_id": job, "event": "start"}) + "\n"
+            )
+        (self.data / "records/1.json").write_text("[" * 2000 + "]" * 2000)
+        (directory / "metrics.csv").write_text(
+            "job_id,unix_ms,elapsed_ms,event,cpu_usec\n2,100,0,done,4\n2,101,1,partial"
+        )
+        self.assertEqual(self.events(), {1: "start", 2: "done"})
+
+    def test_sample_interval(self):
+        for value in ("0", "99", "60001"):
+            result = subprocess.run(
+                [binary, "daemon", "--memory", "4", "--cores", "1", "--sample-ms", value],
+                capture_output=True, timeout=2,
+            )
+            self.assertIn(b"100 to 60000", result.stderr)
+
     def test_corrupt_metrics(self):
         first, path = submit("pass")
         second, other = submit("pass")
         cli("wait", first)
         cli("wait", second)
         self.assertFalse((path / ".rlurmd" / "gpu.csv").exists())
-        with (path / ".rlurmd" / "metrics.csv").open("a") as stream:
-            stream.write("broken\n42,1,1,done,,,,,,\npartial")
+        rows_path = path / ".rlurmd" / "metrics.csv"
+        with rows_path.open("a") as stream:
+            fields = rows_path.read_text().splitlines()[0].split(",")
+            stream.write("broken\n42,1,1,done" + "," * (len(fields) - 4) + "\npartial")
         (other / ".rlurmd" / "metrics.csv").write_text("wrong,header\n")
         (self.data / "records" / f"{first}.json").write_text("{")
         self.assertEqual(self.events(), {first: "done"})

@@ -11,8 +11,13 @@ def check(code):
 
 driver = c.CDLL("libcuda.so.1")
 check(driver.cuInit(0))
+requested = int(sys.argv[1])
+visible = c.c_int()
+check(driver.cuDeviceGetCount(c.byref(visible)))
+if requested > visible.value:
+    sys.exit(f"requested {requested} GPUs but CUDA sees only {visible.value}")
 devices = []
-for index in range(int(sys.argv[1])):
+for index in range(requested):
     device = c.c_int()
     check(driver.cuDeviceGet(c.byref(device), index))
     value = c.create_string_buffer(16)

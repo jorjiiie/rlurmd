@@ -28,7 +28,7 @@ impl Gpu {
     }
     pub async fn stop(mut self) {
         if let Err(error) = self.child.kill().await {
-            eprintln!("GPU helper cleanup: {error}");
+            warn!("GPU helper cleanup: {error}");
         }
     }
 }

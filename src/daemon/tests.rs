@@ -66,6 +66,7 @@ async fn concurrent_jobs_hold_devices_until_cleanup() -> Result<()> {
     let queue = Queue::new(
         root.path().into(),
         Config {
+            reserve_cores: 0,
             cores: 8,
             memory: 16,
             gpus: 2,
@@ -101,6 +102,7 @@ async fn capacity_priority_and_failed_launch() -> Result<()> {
     let queue = Queue::new(
         root.path().into(),
         Config {
+            reserve_cores: 0,
             cores: 4,
             memory: 8,
             gpus: 2,
@@ -129,6 +131,7 @@ async fn lost_runner_notifies_waiters_and_keeps_uncertain_reservations() -> Resu
     let queue = Queue::new(
         root.path().into(),
         Config {
+            reserve_cores: 0,
             cores: 3,
             memory: 8,
             gpus: 1,
@@ -166,6 +169,7 @@ async fn record_failure_cannot_strand_queued_waiter() -> Result<()> {
     let queue = Queue::new(
         root.path().into(),
         Config {
+            reserve_cores: 0,
             cores: 1,
             memory: 1,
             gpus: 0,
@@ -192,6 +196,7 @@ fn disconnected_waiters_release_slots() -> Result<()> {
     let queue = Queue::new(
         root.path().into(),
         Config {
+            reserve_cores: 0,
             cores: 1,
             memory: 1,
             gpus: 0,
@@ -204,7 +209,9 @@ fn disconnected_waiters_release_slots() -> Result<()> {
         daemon.handle(Request::Wait(id), tx);
         rx
     };
-    let mut listeners: Vec<_> = (0..48).map(|_| subscribe(&mut daemon)).collect();
+    let mut listeners: Vec<_> = (0..server::max_waiters())
+        .map(|_| subscribe(&mut daemon))
+        .collect();
     assert!(matches!(
         subscribe(&mut daemon).try_recv()?,
         Response::Error(_)
