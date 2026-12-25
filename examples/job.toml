@@ -1,0 +1,10 @@
+#! rlurm
+
+[resources]
+cpus = 1
+mem_gb = 10
+gpus = 0
+
+[job]
+name = "blah"
+priority = 0 # optional; defaults to 0

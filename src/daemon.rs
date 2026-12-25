@@ -1,334 +1,278 @@
-use crate::{protocol, runner};
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+mod cgroup;
+mod devices;
+pub(crate) mod instrumentation;
+mod job;
+mod job_config;
+mod queue;
+mod runner;
+mod scheduler;
+mod server;
+mod storage;
 
-#[derive(Clone, Debug)]
+use crate::{
+    model::{JobStatus, Outcome},
+    protocol::{LsResponse, Request, Response, SubmitResponse},
+};
+use anyhow::Result;
+use queue::Queue;
+use runner::{Completion, ProcessRunner, Runner};
+use server::Server;
+use std::collections::HashMap;
+use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::{sync::oneshot, task::JoinSet};
+#[derive(Debug)]
 /// Options for rlurmd daemon
-pub struct Config {}
-
-impl Config {
-    pub fn parser() -> impl bpaf::Parser<Self> {
-        bpaf::pure(Self {})
-    }
+pub struct Config {
+    pub(crate) memory: usize,
+    pub(crate) cores: usize,
+    pub(crate) gpus: usize,
 }
 
-pub fn run(_config: Config) {
-    println!("lol i don't do anything yet");
+type Reply = oneshot::Sender<Response>;
+
+struct Active {
+    task_id: tokio::task::Id,
+    cancel: Option<oneshot::Sender<()>>,
+    replies: Vec<Reply>,
 }
 
-#[derive(Deserialize)]
-struct JobConfig {
-    resources: Resources,
-    job: JobSettings,
-}
-
-#[derive(Deserialize)]
-struct Resources {
-    cpus: usize,
-    mem_gb: usize,
-    gpu: bool,
-}
-
-#[derive(Deserialize)]
-struct JobSettings {
-    name: String,
-    #[serde(default)]
-    priority: i32,
-}
-
-#[derive(Clone)]
-struct PreparedJob {
-    name: String,
-    priority: i32,
-    cpus: usize,
-    mem_gb: usize,
-    gpu: bool,
-}
-
-struct Job {
-    id: u64,
-    dir: PathBuf,
-    state: JobState,
-}
-
-enum JobState {
-    Staging,
-    Queued(PreparedJob),
-    Cancelled(PreparedJob),
-    Running {
-        spec: PreparedJob,
-        task: runner::Task,
-    },
-    Finished {
-        spec: PreparedJob,
-        exit_code: Option<i32>,
-    },
-}
-
-impl Job {
-    fn spec(&self) -> Option<&PreparedJob> {
-        match &self.state {
-            JobState::Staging => None,
-            JobState::Queued(spec)
-            | JobState::Cancelled(spec)
-            | JobState::Finished { spec, .. } => Some(spec),
-            JobState::Running { spec, .. } => Some(spec),
-        }
-    }
-
-    fn to_info(&self) -> protocol::JobInfo {
-        let status = match &self.state {
-            JobState::Staging => protocol::JobStatus::Staging,
-            JobState::Queued(_) => protocol::JobStatus::Queued,
-            JobState::Cancelled(_) => protocol::JobStatus::Cancelled,
-            JobState::Running { .. } => protocol::JobStatus::Running,
-            JobState::Finished {
-                exit_code: Some(0), ..
-            } => protocol::JobStatus::Done,
-            JobState::Finished { .. } => protocol::JobStatus::Failed,
-        };
-        let spec = self.spec();
-        protocol::JobInfo {
-            id: self.id,
-            name: spec.map_or_else(|| self.id.to_string(), |spec| spec.name.clone()),
-            priority: spec.map_or(0, |spec| spec.priority),
-            status,
-            cpus: spec.map(|spec| spec.cpus),
-            memory_limit: spec.map(|spec| spec.mem_gb),
-            gpu: spec.is_some_and(|spec| spec.gpu),
+impl Active {
+    fn stop(&mut self) {
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
         }
     }
 }
 
-struct State {
-    root_dir: PathBuf,
-    jobs: Vec<Job>,
+enum Action {
+    Respond(Response),
+    Wait(u64),
+    Cancel(u64),
 }
 
-impl State {
-    fn get_job(&mut self, reference: &str) -> Result<&mut Job> {
-        let numeric_id = reference.parse::<u64>().ok();
-        self.jobs
-            .iter_mut()
-            .find(|job| {
-                Some(job.id) == numeric_id || job.spec().is_some_and(|spec| spec.name == reference)
-            })
-            .with_context(|| format!("job {reference:?} not found"))
-    }
+struct Daemon<R> {
+    queue: Queue,
+    runner: R,
+    tasks: JoinSet<(u64, Result<Completion>)>,
+    active: HashMap<u64, Active>,
+    waiters: Vec<(u64, Reply)>,
+}
 
-    pub fn dispatch(&mut self, request: protocol::Request) -> Result<protocol::Response> {
-        match request {
-            protocol::Request::Stage => self.stage(),
-            protocol::Request::Submit(opt) => self.submit(opt),
-            protocol::Request::Cancel(opt) => self.cancel(opt),
-            protocol::Request::Ls => Ok(self.ls()),
+impl<R: Runner> Daemon<R> {
+    fn new(queue: Queue, runner: R) -> Self {
+        Self {
+            queue,
+            runner,
+            tasks: JoinSet::new(),
+            active: HashMap::new(),
+            waiters: Vec::new(),
         }
     }
 
-    pub fn ls(&self) -> protocol::Response {
-        protocol::Response::Ls(protocol::LsResponse {
-            jobs: self.jobs.iter().map(Job::to_info).collect(),
-        })
-    }
-
-    pub fn stage(&mut self) -> Result<protocol::Response> {
-        let parent = self.root_dir.join("jobs");
-        std::fs::create_dir_all(&parent).context("creating jobs dir")?;
-        let id = fastrand::u64(0..);
-        // Placeholder until readable names are implemented.
-        let name = id.to_string();
-        let dir = parent.join(&name);
-        std::fs::create_dir(&dir)
-            .with_context(|| format!("creating job directory {}", dir.display()))?;
-        self.jobs.push(Job {
-            id,
-            dir: dir.clone(),
-            state: JobState::Staging,
-        });
-        Ok(protocol::Response::Stage(protocol::StageResponse {
-            id,
-            name,
-            dir,
-        }))
-    }
-
-    pub fn submit(&mut self, req: protocol::SubmitJobOptions) -> Result<protocol::Response> {
-        let job = self.get_job(&req.id)?;
-        ensure!(
-            matches!(job.state, JobState::Staging),
-            "job {} is not staged",
-            job.id
-        );
-        let prepared = prepare_job(&job.dir, &req)?;
-        job.state = JobState::Queued(prepared);
-        Ok(protocol::Response::Submit(protocol::SubmitResponse {}))
-    }
-
-    pub fn cancel(&mut self, req: protocol::CancelJobOptions) -> Result<protocol::Response> {
-        let job = self.get_job(&req.id)?;
-        let prepared = match &mut job.state {
-            JobState::Queued(prepared) => prepared.clone(),
-            JobState::Running { spec, task } => {
-                // maybe async this
-                task.cancel()?;
-                spec.clone()
+    fn handle(&mut self, request: Request, reply: Reply) {
+        let response = match self.dispatch(request) {
+            Ok(Action::Wait(id)) => return self.waiters.push((id, reply)),
+            Ok(Action::Cancel(id)) => {
+                if let Some(active) = self.active.get_mut(&id) {
+                    active.stop();
+                    active.replies.push(reply);
+                    return;
+                }
+                match self.queue.cancel_queued(id) {
+                    Ok(()) => {
+                        self.notify(id);
+                        Response::Cancel
+                    }
+                    Err(error) => Response::Error(format!("{error:#}")),
+                }
             }
-            JobState::Cancelled(_) => return Ok(protocol::Response::Cancel),
-            JobState::Staging => bail!("job {} is staged, not queued or running", job.id),
-            JobState::Finished { .. } => bail!("job {} has already finished", job.id),
+            Ok(Action::Respond(response)) => response,
+            Err(error) => Response::Error(format!("{error:#}")),
         };
-        job.state = JobState::Cancelled(prepared);
-        Ok(protocol::Response::Cancel)
+        let _ = reply.send(response);
     }
 
-    pub fn new() -> Result<Self> {
-        // TODO: cleanup this path dir thing
-        let root_dir = PathBuf::from(
-            std::env::var_os("STATE_DIRECTORY")
-                .context("STATE_DIRECTORY environment variable not set")?,
-        );
-        std::fs::create_dir_all(&root_dir).context("creating scheduler state directory")?;
-        Ok(Self {
-            root_dir,
-            jobs: Vec::new(),
-        })
+    fn dispatch(&mut self, request: Request) -> Result<Action> {
+        let response = match request {
+            Request::Stage => Response::Stage(self.queue.stage()?),
+            Request::Submit(options) => {
+                self.queue.submit(options)?;
+                Response::Submit(SubmitResponse {})
+            }
+            Request::Ls => Response::Ls(LsResponse {
+                jobs: self.queue.list(),
+            }),
+            Request::Priority { id, priority } => {
+                self.queue.priority(id, priority)?;
+                Response::Updated
+            }
+            Request::Cancel(opt) => return Ok(Action::Cancel(self.queue.resolve(&opt.id)?)),
+            Request::Wait(id) => {
+                let job = self.queue.info(id)?;
+                anyhow::ensure!(
+                    job.status != JobStatus::Staging,
+                    "job {id} has not been submitted"
+                );
+                if matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+                    self.waiters.retain(|(_, reply)| !reply.is_closed());
+                    anyhow::ensure!(self.waiters.len() < 48, "too many active waits");
+                    return Ok(Action::Wait(id));
+                }
+                Response::Wait(job)
+            }
+        };
+        Ok(Action::Respond(response))
     }
-}
 
-fn prepare_job(dir: &Path, options: &protocol::SubmitJobOptions) -> Result<PreparedJob> {
-    ensure!(
-        options.cpus.is_none_or(|n| n > 0),
-        "CPU count must be positive"
-    );
-    ensure!(
-        options.memory_limit.is_none_or(|n| n > 0),
-        "memory limit must be positive"
-    );
-    let mut contents = String::new();
-    required_job_file(dir, "job.toml")?
-        .read_to_string(&mut contents)
-        .with_context(|| format!("could not read job.toml in {} as UTF-8 text", dir.display()))?;
-    let config: JobConfig = toml::from_str(&contents)
-        .map_err(|error| anyhow::anyhow!("invalid job.toml in {}:\n{error}", dir.display()))?;
-    required_job_file(dir, "main.py")?;
-
-    ensure!(
-        config.resources.cpus > 0,
-        "invalid job.toml: resources.cpus must be greater than zero"
-    );
-    ensure!(
-        config.resources.mem_gb > 0,
-        "invalid job.toml: resources.mem_gb must be greater than zero"
-    );
-    ensure!(
-        !config.job.name.trim().is_empty(),
-        "invalid job.toml: job.name must not be empty"
-    );
-
-    Ok(PreparedJob {
-        name: config.job.name,
-        priority: config.job.priority,
-        cpus: options.cpus.unwrap_or(config.resources.cpus),
-        mem_gb: options.memory_limit.unwrap_or(config.resources.mem_gb),
-        gpu: config.resources.gpu,
-    })
-}
-
-fn required_job_file(dir: &Path, name: &str) -> Result<std::fs::File> {
-    let path = dir.join(name);
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            bail!(
-                "{name} not found in {}; add it before submitting the job",
-                dir.display()
-            );
+    fn notify(&mut self, id: u64) {
+        if !self.waiters.iter().any(|(waiting, _)| *waiting == id) {
+            return;
         }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("could not open {name} in {}", dir.display()));
-        }
-    };
-    ensure!(
-        file.metadata()
-            .with_context(|| format!("could not inspect {}", path.display()))?
-            .is_file(),
-        "{name} in {} must be a regular file",
-        dir.display()
-    );
-    Ok(file)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn prepared() -> PreparedJob {
-        PreparedJob {
-            name: "hold-gpu".into(),
-            priority: 0,
-            cpus: 1,
-            mem_gb: 1,
-            gpu: true,
+        let response = self
+            .queue
+            .info(id)
+            .map(Response::Wait)
+            .unwrap_or_else(|e| Response::Error(format!("{e:#}")));
+        for (_, reply) in self.waiters.extract_if(.., |(waiting, _)| *waiting == id) {
+            let _ = reply.send(response.clone());
         }
     }
 
-    #[test]
-    fn cancels_queued_jobs_by_name_or_id_and_keeps_them_visible() -> Result<()> {
-        let mut state = State {
-            root_dir: PathBuf::new(),
-            jobs: vec![Job {
-                id: 42,
-                dir: PathBuf::from("jobs/42"),
-                state: JobState::Queued(prepared()),
-            }],
-        };
-        state.dispatch(protocol::Request::Cancel(protocol::CancelJobOptions {
-            id: "hold-gpu".into(),
-        }))?;
-        assert!(matches!(state.jobs[0].state, JobState::Cancelled(_)));
-        let protocol::Response::Ls(listed) = state.ls() else {
-            unreachable!()
-        };
-        assert_eq!(listed.jobs[0].status, protocol::JobStatus::Cancelled);
-        assert_eq!(listed.jobs[0].name, "hold-gpu");
-        assert!(listed.jobs[0].gpu);
-        // Repeated cancellation is harmless, including through a different reference.
-        state.cancel(protocol::CancelJobOptions { id: "42".into() })?;
-        assert!(
-            state
-                .cancel(protocol::CancelJobOptions {
-                    id: "missing".into()
-                })
-                .is_err()
-        );
+    fn schedule(&mut self) -> Result<()> {
+        while let Some(job) = self.queue.schedule()? {
+            let id = job.id;
+            let (tx, rx) = oneshot::channel();
+            match self.runner.start(&job, rx) {
+                Ok(task) => {
+                    let task_id = self.tasks.spawn(async move { (id, task.await) }).id();
+                    self.active.insert(
+                        id,
+                        Active {
+                            task_id,
+                            cancel: Some(tx),
+                            replies: Vec::new(),
+                        },
+                    );
+                }
+                Err(error) => {
+                    self.queue
+                        .finish(id, Outcome::LaunchError(format!("{error:#}")))?;
+                    self.notify(id);
+                }
+            }
+        }
         Ok(())
     }
 
-    #[test]
-    fn runner_stub_cannot_report_success_or_change_a_running_job_to_cancelled() {
-        let mut state = State {
-            root_dir: PathBuf::new(),
-            jobs: vec![Job {
-                id: 42,
-                dir: PathBuf::from("jobs/42"),
-                state: JobState::Running {
-                    spec: prepared(),
-                    task: runner::Task,
-                },
-            }],
+    fn complete(&mut self, id: u64, result: Result<Completion>) -> Result<()> {
+        let active = self
+            .active
+            .remove(&id)
+            .expect("completion from active runner");
+        let response = match result {
+            Err(error) => {
+                let message =
+                    format!("job {id}: runner failed, resources held until restart: {error:#}");
+                eprintln!("{message}");
+                self.queue
+                    .finish(id, Outcome::RunnerError(message.clone()))?;
+                for blocked in self.queue.fail_blocked() {
+                    self.notify(blocked);
+                }
+                Response::Error(message)
+            }
+            Ok(Completion::Finished(outcome)) => {
+                self.queue.finish(id, outcome)?;
+                Response::Error(format!("job {id} has already finished"))
+            }
+            Ok(Completion::Cancelled) => {
+                self.queue.cancelled_by_runner(id)?;
+                Response::Cancel
+            }
         };
-        let error = state
-            .cancel(protocol::CancelJobOptions { id: "42".into() })
-            .unwrap_err();
-        assert!(error.to_string().contains("not implemented"));
-        assert_eq!(state.jobs[0].to_info().status, protocol::JobStatus::Running);
-        assert!(runner::Task::start(Path::new("jobs/42")).is_err());
-        let JobState::Running { task, .. } = &mut state.jobs[0].state else {
-            unreachable!()
-        };
-        assert!(task.check_exit().is_err());
+        self.notify(id);
+        for reply in active.replies {
+            let _ = reply.send(response.clone());
+        }
+        Ok(())
+    }
+
+    fn joined(
+        &mut self,
+        result: std::result::Result<(u64, Result<Completion>), tokio::task::JoinError>,
+    ) -> Result<()> {
+        match result {
+            Ok((id, status)) => self.complete(id, status),
+            Err(error) => {
+                let Some((&id, _)) = self.active.iter().find(|(_, a)| a.task_id == error.id())
+                else {
+                    return Err(error.into());
+                };
+                self.complete(id, Err(error.into()))
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        for active in self.active.values_mut() {
+            active.stop();
+        }
+        let mut result = Ok(());
+        // Drain every runner even if another runner or record write fails.
+        while let Some(joined) = self.tasks.join_next().await {
+            result = result.and(self.joined(joined));
+        }
+        result
+    }
+
+    async fn serve(&mut self, server: &mut Server) -> Result<()> {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let (tx, mut requests) = tokio::sync::mpsc::channel(64);
+        let listener = server.serve(tx);
+        tokio::pin!(listener);
+        loop {
+            self.schedule()?;
+            tokio::select! {
+                result = &mut listener => return result,
+                _ = terminate.recv() => return Ok(()),
+                _ = interrupt.recv() => return Ok(()),
+                Some((request, reply)) = requests.recv() => self.handle(request, reply),
+                Some(joined) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    self.joined(joined)?;
+                }
+            }
+        }
     }
 }
+
+#[tokio::main(flavor = "current_thread")]
+pub async fn run(config: Config, dir: Option<PathBuf>) -> Result<()> {
+    let root = crate::paths::runtime_dir()?;
+    let mut server = Server::bind()?;
+    let data = dir
+        .or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
+        .unwrap_or(root);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)?;
+    let devices = devices::Devices::discover(config.gpus).await?;
+    let mut daemon = Daemon::new(
+        Queue::new(data.canonicalize()?, config)?,
+        ProcessRunner(devices),
+    );
+    let result = daemon.serve(&mut server).await;
+    let shutdown = daemon.shutdown().await;
+    for (_, reply) in daemon.waiters.drain(..) {
+        let _ = reply.send(Response::Error(
+            "daemon stopped while job was queued".into(),
+        ));
+    }
+    server.drain().await;
+    result.and(shutdown)
+}
+
+#[cfg(test)]
+mod tests;
