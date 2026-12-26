@@ -1,5 +1,7 @@
 # rlurmd 
 
+dec 2026: slop warning, I think I wanted this to be useful more than I wanted to learn rust so that's the state of the project.
+
 slurmd, but uh rlurmd
 
 Single-node scheduler for concurrent compute jobs.
@@ -79,15 +81,24 @@ Down and press `q` to quit. Piping its output prints one snapshot.
 milliseconds. Reserved totals include quarantined resources. GPU slot
 numbers refer to the scheduler pool.
 
+`./scripts/start-local.sh` starts the scheduler and dashboard together as
+transient systemd user services. Set `RLURMD_WEB_PORT` to change the default
+port of 8766. Neither service starts at boot. Use `systemctl --user stop rlurmd`
+to stop both or `systemctl --user restart rlurmd-web` to reload just the viewer
+after rebuilding. If the scheduler is already running alone, run `rlurmd web`
+separately to view it without interrupting jobs.
+
 Open [the local dashboard](http://127.0.0.1:8766/) while `web` runs.
 Search by name or ID, filter by state, sort the queue and select a job to
-see timing, outcome and metric charts. Capacity bars show reservations.
+see dates, outcome, metrics, stdout, stderr and directory listings.
+Select a host usage reading to inspect system or GPU graphs.
+Capacity bars show reservations.
 Charts show measurements where available. CPU and memory charts require
 cgroup accounting. GPU measurements cover the entire device.
 
 Both viewers are independent clients. Stopping them leaves jobs running.
 The dashboard exposes read-only current and historical data, including
-job names, to anyone who can reach it. It has no authentication or job
+job names, filenames and log contents, to anyone who can reach it. It has no authentication or job
 controls. It listens only on IPv4 loopback. For reverse proxy use and
 API details see [frontend/README.md](frontend/README.md).
 
@@ -184,12 +195,16 @@ failed and cancelled jobs enter it directly as they leave the live queue.
 Quarantined jobs stay live until shutdown because they still own resources.
 Holds are session-only. No historical job starts or reserves resources.
 
-The cache has an estimated **20 MiB metadata budget**. Startup orders
+The cache has an estimated **50 MiB metadata budget**. Startup orders
 records by file modification time and skips unreadable or invalid records
 with a warning. Live completions enter as the newest items. Eviction drops
 the oldest cached entries and leaves every file on disk. The budget excludes
 live jobs, response buffers and allocator overhead. Detailed measurements
 stay in the job directory and are read only when requested.
+
+If a final record write fails, the daemon remembers the job ID until
+shutdown to prevent resubmission from a stale record, even after eviction.
+After a restart, only the last successful disk record is available.
 
 Prior records appear with `previous_session: true`. A last recorded state of
 `running` appears as `interrupted`, and `queued` appears as `abandoned`.
